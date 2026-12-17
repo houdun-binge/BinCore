@@ -174,7 +174,7 @@ subnet-proxy = 192.168.50.0/24
 | 按来源、目的和端口限制访问 | [ACL 访问控制](wiki/典型场景与操作.md#8-acl-访问控制) | 从 `default = deny` 开始逐条放行，并用实际业务验证收发两个方向 |
 | 把节点安装成 Windows 系统服务 | [Windows 服务](wiki/典型场景与操作.md#11-windows-服务安装与原位升级) | 先 `check`，再对新二进制执行 `service-install`，通过 `service-status` 验收 |
 
-完整配置、静态直连、多服务器、TLS/WSS/H2/H3/轮询中继、KCP/QUIC 代理、WireGuard、L2、撤销与密钥轮换请从 [GitHub Wiki 首页](https://github.com/houdun-binge/BinCore/wiki/首页)、[Gitee Wiki 首页](https://gitee.com/Ru_Liu/bin-core/wikis/首页)、[Wiki 源文件](wiki/首页.md)或[使用手册](docs/user-guide.md)进入。
+完整配置、静态直连、多服务器、TLS/WSS/H2/H3/轮询中继、KCP/QUIC 代理、WireGuard、L2、撤销与密钥轮换请从 [GitHub Wiki 首页](https://github.com/houdun-binge/BinCore/wiki/首页)、[Gitee Wiki 首页](https://gitee.com/Ru_Liu/bin-core/wikis/首页)、[Gitee 版 Wiki 源文件](wiki/首页.md)或[使用手册](docs/user-guide.md)进入。
 
 ## 运行模式
 
@@ -189,8 +189,8 @@ subnet-proxy = 192.168.50.0/24
 | 文档 | 内容 |
 | --- | --- |
 | [GitHub Wiki](https://github.com/houdun-binge/BinCore/wiki/首页) | GitHub 上的完整中文使用文档，含快速开始、典型场景、命令参考、配置、网络、部署、安全、测试和排障 |
-| [Gitee Wiki](https://gitee.com/Ru_Liu/bin-core/wikis/首页) | Gitee 镜像同步的在线 Wiki；两处 Wiki 源文件均保存在 [`wiki/`](wiki/首页.md) |
-| [Wiki 源文件](wiki/首页.md) | 可离线阅读和通过 Pull Request 修改的 Markdown 文档 |
+| [Gitee Wiki](https://gitee.com/Ru_Liu/bin-core/wikis/首页) | Gitee 镜像同步的在线 Wiki；Gitee 版源文件保存在 [wiki/首页.md](wiki/首页.md) |
+| [Gitee 版 Wiki 源文件](wiki/首页.md) | 可离线阅读和通过 Pull Request 修改的 Markdown 文档 |
 | [使用手册](docs/user-guide.md) | 完整配置块、命令、代理、WireGuard、L2、撤销、密钥轮换、控制面及全部基准测试命令 |
 | [架构设计](docs/architecture.md) | 分层与 crate、数据面、P2P/中继、多路径、集群、L2、WireGuard、安全模型与里程碑 |
 | [协议规范](docs/protocol.md) | `BINC` family、协商、Noise 握手、帧格式、代理、受限网络中继、集群共识、E2E、L2、WireGuard 与兼容性纪律 |
@@ -248,4 +248,4 @@ BinCore 采用 [Apache License 2.0](LICENSE) 开源，允许在遵守许可证�
 
 ## 参与贡献
 
-欢迎通过 [GitHub Issues](https://github.com/houdun-binge/BinCore/issues) 提交问题，或提交经过验证的代码与文档 Pull Request。提交前请运行相关测试与 `check` 预检，保持协议兼容性纪律，不在配置、日志、测试或提交记录中写入真实服务器地址、密码、私钥、Token 或用户数据。Wiki 各页面的源文件位于 [`wiki/`](wiki/首页.md)，可按同样结构提交 Pull Request。
+欢迎通过 [GitHub Issues](https://github.com/houdun-binge/BinCore/issues) 提交问题，或提交经过验证的代码与文档 Pull Request。提交前请运行相关测试与 `check` 预检，保持协议兼容性纪律，不在配置、日志、测试或提交记录中写入真实服务器地址、密码、私钥、Token 或用户数据。Gitee 版 Wiki 各页面的源文件位于 [`wiki/`](wiki/首页.md)，GitHub Wiki 页面则在独立 Wiki 仓库维护。
