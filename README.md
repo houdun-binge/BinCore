@@ -1,12 +1,14 @@
 # BinCore
 
 [![Apache License 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![GitHub](https://img.shields.io/badge/GitHub-houdun--binge%2FBinCore-181717?logo=github)](https://github.com/houdun-binge/BinCore)
+[![Gitee](https://img.shields.io/badge/Gitee-Ru__Liu%2Fbin--core-C71D23?logo=gitee)](https://gitee.com/Ru_Liu/bin-core)
 
 BinCore 是一个**完全自研、Windows 优先、P2P 优先**的加密内网穿透与异地组网内核，使用 Rust 实现。项目不基于 EasyTier，包含服务器端内核 `bincored` 与客户端/服务节点内核 `bincore`；只有相同 `family_id` 且能协商出公共协议版本的 BinCore 节点才能原生组网。
 
 当前版本：**b1.0.0**。目标规模为几台到几十台设备，适合远程办公、异地访问 NAS/服务器、联机游戏、物联网设备互联与受限网络接入。当前通过了仓库内自动化、内存驱动、模拟 NAT/弱网与本机真实 TLS/QUIC 回归，但尚未完成独立安全审计和全部真实网络验收，见[上线边界](docs/deployment.md#8-上线门槛)。
 
-**先选路线：** Windows 下载或构建发布包后，从下文[快速开始](#快速开始)完成三节点组网；需要访问 HTTP/SSH/数据库等具体服务时，看[组网完成后如何使用](#组网完成后如何使用)；部署为长期运行前看 [Wiki 的部署与升级](wiki/部署与升级.md)。命令字段拿不准时查 [Wiki 命令参考](wiki/命令与日常操作参考.md)，遇到失败按[故障排查](wiki/故障排查.md)定位。
+**先选路线：** Windows 下载或构建发布包后，从下文[快速开始](#快速开始)完成三节点组网；需要访问 HTTP/SSH/数据库等具体服务时，看[组网完成后如何使用](#组网完成后如何使用)；部署为长期运行前看 [部署与升级](https://github.com/houdun-binge/BinCore/wiki/部署与升级)。命令字段拿不准时查 [命令与日常操作参考](https://github.com/houdun-binge/BinCore/wiki/命令与日常操作参考)，遇到失败按[故障排查](https://github.com/houdun-binge/BinCore/wiki/故障排查)定位。
 
 ## 核心能力
 
@@ -172,7 +174,7 @@ subnet-proxy = 192.168.50.0/24
 | 按来源、目的和端口限制访问 | [ACL 访问控制](wiki/典型场景与操作.md#8-acl-访问控制) | 从 `default = deny` 开始逐条放行，并用实际业务验证收发两个方向 |
 | 把节点安装成 Windows 系统服务 | [Windows 服务](wiki/典型场景与操作.md#11-windows-服务安装与原位升级) | 先 `check`，再对新二进制执行 `service-install`，通过 `service-status` 验收 |
 
-完整配置、静态直连、多服务器、TLS/WSS/H2/H3/轮询中继、KCP/QUIC 代理、WireGuard、L2、撤销与密钥轮换请从 [Gitee Wiki 首页](https://gitee.com/Ru_Liu/bin-core/wikis/首页)、[Wiki 源文件](wiki/首页.md)或[使用手册](docs/user-guide.md)进入。
+完整配置、静态直连、多服务器、TLS/WSS/H2/H3/轮询中继、KCP/QUIC 代理、WireGuard、L2、撤销与密钥轮换请从 [GitHub Wiki 首页](https://github.com/houdun-binge/BinCore/wiki/首页)、[Gitee Wiki 首页](https://gitee.com/Ru_Liu/bin-core/wikis/首页)、[Wiki 源文件](wiki/首页.md)或[使用手册](docs/user-guide.md)进入。
 
 ## 运行模式
 
@@ -186,16 +188,24 @@ subnet-proxy = 192.168.50.0/24
 
 | 文档 | 内容 |
 | --- | --- |
-| [Gitee Wiki](https://gitee.com/Ru_Liu/bin-core/wikis/首页) | 面向使用者的快速开始、配置索引、网络穿透、部署、安全、测试、排障与路线图；源文件位于 [`wiki/`](wiki/首页.md) |
-| [Wiki 命令参考](wiki/命令与日常操作参考.md) | 全部 CLI 命令、密钥与状态文件操作、控制面查询、热更新、Windows 服务和脚本使用约定 |
-| [Wiki 快速开始](wiki/快速开始.md) | 带成功判据、预期状态和常见误区的三节点完整演练 |
-| [Wiki 典型场景](wiki/典型场景与操作.md) | 以目标为导向的配置片段：访问服务/子网、中继限速、ACL、WireGuard、L2、撤销换钥和服务升级 |
+| [GitHub Wiki](https://github.com/houdun-binge/BinCore/wiki/首页) | GitHub 上的完整中文使用文档，含快速开始、典型场景、命令参考、配置、网络、部署、安全、测试和排障 |
+| [Gitee Wiki](https://gitee.com/Ru_Liu/bin-core/wikis/首页) | Gitee 镜像同步的在线 Wiki；两处 Wiki 源文件均保存在 [`wiki/`](wiki/首页.md) |
+| [Wiki 源文件](wiki/首页.md) | 可离线阅读和通过 Pull Request 修改的 Markdown 文档 |
 | [使用手册](docs/user-guide.md) | 完整配置块、命令、代理、WireGuard、L2、撤销、密钥轮换、控制面及全部基准测试命令 |
 | [架构设计](docs/architecture.md) | 分层与 crate、数据面、P2P/中继、多路径、集群、L2、WireGuard、安全模型与里程碑 |
 | [协议规范](docs/protocol.md) | `BINC` family、协商、Noise 握手、帧格式、代理、受限网络中继、集群共识、E2E、L2、WireGuard 与兼容性纪律 |
 | [部署与升级](docs/deployment.md) | 发布包完整性、目录权限、预检、Windows 服务升级回滚、Linux 升级、备份恢复、共享网络密钥轮换与上线门槛 |
 
 ## 构建与测试
+
+获取源码：
+
+```bash
+git clone https://github.com/houdun-binge/BinCore.git
+cd BinCore
+```
+
+也可以从仓库页面选择 **Code → Local → SSH** 克隆。
 
 Windows x64 使用仓库固定工具链，见 `rust-toolchain.toml` 与 `.cargo/config.toml`。首次构建或更新工具链后执行：
 
@@ -220,7 +230,7 @@ RUSTUP_TOOLCHAIN=stable cargo build --release --locked -p bincore-server --bin b
 
 `verify-release.ps1` 校验清单、文件大小与逐文件 SHA-256，并执行 `--version`/`--help` 烟雾检查。哈希仅提供完整性，不等同于 Authenticode 发布者身份；正式分发前仍需使用受控组织证书签名。
 
-默认自动化回归之外，仓库还提供公网中继、本机 NAT 模拟、L2/发现/QUIC、弱网、延迟、轮询/H2/H3、Raft 进程级故障切换和 WireGuard 互操作测试。测试环境变量与逐条命令见[使用手册](docs/user-guide.md)或 Wiki 的[测试与性能](wiki/测试与性能.md)。
+默认自动化回归之外，仓库还提供公网中继、本机 NAT 模拟、L2/发现/QUIC、弱网、延迟、轮询/H2/H3、Raft 进程级故障切换和 WireGuard 互操作测试。测试环境变量与逐条命令见[使用手册](docs/user-guide.md)或 Wiki 的[测试与性能](https://github.com/houdun-binge/BinCore/wiki/测试与性能)。
 
 ## 安全与上线边界
 
@@ -238,4 +248,4 @@ BinCore 采用 [Apache License 2.0](LICENSE) 开源，允许在遵守许可证�
 
 ## 参与贡献
 
-欢迎提交问题、文档修正和经过验证的代码改动。提交前请运行相关测试与 `check` 预检，保持协议兼容性纪律，不在配置、日志、测试或提交记录中写入真实服务器地址、密码、私钥、Token 或用户数据。Wiki 各页面的源文件位于 [`wiki/`](wiki/首页.md)，可按同样结构提交 Pull Request。
+欢迎通过 [GitHub Issues](https://github.com/houdun-binge/BinCore/issues) 提交问题，或提交经过验证的代码与文档 Pull Request。提交前请运行相关测试与 `check` 预检，保持协议兼容性纪律，不在配置、日志、测试或提交记录中写入真实服务器地址、密码、私钥、Token 或用户数据。Wiki 各页面的源文件位于 [`wiki/`](wiki/首页.md)，可按同样结构提交 Pull Request。
