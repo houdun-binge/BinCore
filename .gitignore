@@ -1,0 +1,9 @@
+/target
+/target-*
+/dist
+/tools/bin/
+/tools/bincore-lld/target/
+/tools/*.exe
+*.log
+**/*.rs.bk
+*.pdb

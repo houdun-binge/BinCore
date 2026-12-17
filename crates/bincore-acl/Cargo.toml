@@ -1,0 +1,9 @@
+[package]
+name = "bincore-acl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bincore-proto = { path = "../bincore-proto" }
+bincore-route = { path = "../bincore-route" }

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bincore-proto",
+    "crates/bincore-crypto",
+    "crates/bincore-transport",
+    "crates/bincore-route",
+    "crates/bincore-path",
+    "crates/bincore-punch",
+    "crates/bincore-signal",
+    "crates/bincore-relay",
+    "crates/bincore-traffic",
+    "crates/bincore-server",
+    "crates/bincore-tun",
+    "crates/bincore-client",
+    "crates/bincore-config",
+    "crates/bincore-arq",
+    "crates/bincore-proxy",
+    "crates/bincore-quic",
+    "crates/bincore-service",
+    "crates/bincore-acl",
+    "crates/bincore-ipc",
+    "crates/bincore-l2",
+    "crates/bincore-consensus",
+    "crates/bincore-wg",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace.dependencies]
+blake3 = "1"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+rand = "0.8"
+socket2 = "0.6"
+snow = "0.9"
+thiserror = "1"
+tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "macros", "time", "sync", "io-util"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+wintun = "0.5"
+windows-service = "0.8"
+zeroize = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

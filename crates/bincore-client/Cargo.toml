@@ -1,0 +1,42 @@
+[package]
+name = "bincore-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bincore-acl = { path = "../bincore-acl" }
+bincore-crypto = { path = "../bincore-crypto" }
+bincore-config = { path = "../bincore-config" }
+bincore-ipc = { path = "../bincore-ipc" }
+bincore-l2 = { path = "../bincore-l2" }
+bincore-path = { path = "../bincore-path" }
+bincore-proto = { path = "../bincore-proto" }
+bincore-proxy = { path = "../bincore-proxy" }
+bincore-quic = { path = "../bincore-quic" }
+bincore-punch = { path = "../bincore-punch" }
+bincore-relay = { path = "../bincore-relay" }
+bincore-route = { path = "../bincore-route" }
+bincore-signal = { path = "../bincore-signal" }
+bincore-transport = { path = "../bincore-transport" }
+bincore-traffic = { path = "../bincore-traffic" }
+bincore-tun = { path = "../bincore-tun" }
+bincore-wg = { path = "../bincore-wg" }
+blake3.workspace = true
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "log"] }
+rand.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false }
+zeroize.workspace = true
+
+[dev-dependencies]
+bincore-server = { path = "../bincore-server" }
+
+[target.'cfg(windows)'.dependencies]
+bincore-service = { path = "../bincore-service" }
+
+[[bin]]
+name = "bincore"
+path = "src/bin/bincore.rs"

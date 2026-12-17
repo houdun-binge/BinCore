@@ -1,0 +1,10 @@
+[package]
+name = "bincore-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+windows-service.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_System_Services"] }

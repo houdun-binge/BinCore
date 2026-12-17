@@ -1,0 +1,93 @@
+[bincore]
+format = 1
+
+[server]
+listen = 0.0.0.0:51820
+max-ttl-secs = 3600
+max-records = 10000
+max-records-per-ip = 128
+# Optional persistence of signed node records across restarts. The file is
+# written atomically with a BLAKE3 checksum and mode 0600 on Unix.
+# state-file = /var/lib/bincore/registry.state
+# Optional server-side node identity revocation. revocation-authority alone is
+# valid when lists will be loaded later through the control endpoint or v3
+# cluster sync. Both list files contain one hexadecimal signed envelope per
+# line, may hold multiple networks, and are bound to a single network by the
+# signed network ID inside each envelope.
+# revocation-file = /etc/bincore/revocations.txt
+# revocation-state-file = /var/lib/bincore/revocations.state
+# Each authority is <epoch>:<64-hex-public-key>; up to 8 distinct epochs.
+# revocation-authority = 1:<old-public-key>, 2:<rotated-public-key>
+# Optional blind-relay rate limits in kbps (0 disables the limit). They apply
+# to every UDP, TLS and WSS relayed envelope; per-node buckets key by source
+# NodeId. Excess packets are dropped and counted in ServerSnapshot.
+# relay-rate-limit-kbps = 100000
+# relay-rate-limit-per-node-kbps = 20000
+# Optional atomic state for policies changed through set-relay-policy. When
+# present, the saved policy overrides the static rate and queue fields on restart.
+# relay-policy-state-file = /var/lib/bincore/relay-policy.state
+
+# Optional TLS 1.3 relay on TCP/443 for networks that block UDP.
+# The certificate SAN must match the client's tls-relay address
+# (or the client must use tls-server-pin).
+# tls-listen = 0.0.0.0:443
+# tls-cert-file = /etc/bincore/certs/fullchain.pem
+# tls-key-file = /etc/bincore/certs/privkey.pem
+
+# Optional standard RFC 6455 WSS relay over TLS 1.3. The client wss-relay
+# address and certificate name must match (or the client must use
+# wss-server-pin). The default path is /bincore. TLS and WSS may reuse the same
+# listen address with identical certificate and key files; ALPN selects the
+# framing for each connection.
+# The same TLS listener also accepts ALPN h2 for HTTP/2 Extended CONNECT
+# WebSocket relay. Clients use h2-relay/h2-path and the normal TLS trust
+# options; h2-server-name can override SNI and certificate name validation.
+# wss-listen = 0.0.0.0:8443
+# wss-cert-file = /etc/bincore/certs/fullchain.pem
+# wss-key-file = /etc/bincore/certs/privkey.pem
+# wss-path = /bincore
+
+# Optional HTTP/1.1 POST polling relay for proxies that reject WebSockets.
+# Clients use poll-relay/poll-path; the default path is /bincore/poll.
+# poll-listen = 0.0.0.0:9443
+# poll-cert-file = /etc/bincore/certs/fullchain.pem
+# poll-key-file = /etc/bincore/certs/privkey.pem
+# poll-path = /bincore/poll
+
+# Optional plaintext RFC 6455 WebSocket origin for a trusted TLS-terminating
+# reverse proxy. Only loopback/private bind addresses are accepted. Clients
+# still connect over wss:// to the proxy; never expose this listener publicly.
+# ws-listen = 127.0.0.1:8080
+# ws-path = /bincore
+
+# Optional HTTP/3 Extended CONNECT WebSocket relay. QUIC uses its own UDP
+# port, which must not conflict with the main server.listen address.
+# h3-listen = 0.0.0.0:8444
+# h3-cert-file = /etc/bincore/certs/fullchain.pem
+# h3-key-file = /etc/bincore/certs/privkey.pem
+# h3-path = /bincore
+
+# Optional registry replication across configured peer servers. Generate one
+# 32-byte key with `bincored cluster-keygen`, copy it securely to every peer,
+# protect it as a secret, and restrict the cluster port to trusted networks.
+# [cluster]
+# listen = 0.0.0.0:51900
+# advertise = 203.0.113.11:51900
+# peers = 203.0.113.11:51900, 203.0.113.12:51900
+# key-file = /etc/bincore/cluster.key
+# sync-interval-secs = 5
+# batch-records = 128
+# relay-hop-limit = 3
+# Set a per-server consensus state file to enable Raft leader election,
+# persistent vote/log state and automatic member discovery over v4 sessions.
+# advertise must be reachable by peers and unique within the cluster.
+# consensus-state-file = /var/lib/bincore/consensus.state
+# election-timeout-min-ms = 1500
+# election-timeout-max-ms = 3000
+# heartbeat-interval-ms = 300
+
+# Optional local control endpoint. Windows uses a named pipe; Unix uses a Unix
+# domain socket whose file name starts with bincore- and whose mode is 0600.
+# The provided systemd unit creates /run/bincore with RuntimeDirectory=bincore.
+# [control]
+# socket = /run/bincore/bincore-relay.sock

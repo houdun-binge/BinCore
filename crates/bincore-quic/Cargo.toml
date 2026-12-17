@@ -1,0 +1,24 @@
+[package]
+name = "bincore-quic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
+bytes = "1"
+chacha20 = "0.10"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+cipher = "0.5"
+hmac = "0.13"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "log"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["log"] }
+rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-pemfile = "1"
+rustls-pure = "0.15.6"
+sha2 = "0.11"
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+webpki-roots = "0.26"

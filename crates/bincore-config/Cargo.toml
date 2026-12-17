@@ -1,0 +1,15 @@
+[package]
+name = "bincore-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bincore-crypto = { path = "../bincore-crypto" }
+bincore-acl = { path = "../bincore-acl" }
+bincore-proto = { path = "../bincore-proto" }
+bincore-route = { path = "../bincore-route" }
+bincore-wg = { path = "../bincore-wg" }
+rand.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

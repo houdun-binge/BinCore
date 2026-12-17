@@ -1,0 +1,11 @@
+[package]
+name = "bincore-signal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bincore-crypto = { path = "../bincore-crypto" }
+bincore-proto = { path = "../bincore-proto" }
+bincore-punch = { path = "../bincore-punch" }
+thiserror.workspace = true

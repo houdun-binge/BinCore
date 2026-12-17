@@ -1,0 +1,11 @@
+[package]
+name = "bincore-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wintun.workspace = true

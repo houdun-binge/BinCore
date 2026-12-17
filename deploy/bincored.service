@@ -1,0 +1,33 @@
+[Unit]
+Description=BinCore rendezvous, STUN and relay server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bincore
+Group=bincore
+ExecStartPre=/opt/bincore/bin/bincored check --config /etc/bincore/bincored.conf
+ExecStart=/opt/bincore/bin/bincored --config /etc/bincore/bincored.conf
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RuntimeDirectory=bincore
+RuntimeDirectoryMode=0700
+StateDirectory=bincore
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

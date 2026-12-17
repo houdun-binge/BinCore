@@ -1,0 +1,12 @@
+[package]
+name = "bincore-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bincore-crypto = { path = "../bincore-crypto" }
+bincore-proto = { path = "../bincore-proto" }
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

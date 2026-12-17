@@ -1,0 +1,7 @@
+[package]
+name = "bincore-traffic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-gnu]
+linker = "tools/bin/rust-lld.exe"
+rustflags = ["-Zunstable-options", "-C", "linker-flavor=gnu-lld"]
