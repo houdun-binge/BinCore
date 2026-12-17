@@ -2,24 +2,26 @@
 
 <p align="center"><b>完全自研 · Windows 优先 · P2P 优先的加密内网穿透与异地组网内核</b></p>
 
+<p align="center"><sub>Self-developed, Windows-first, P2P-first encrypted mesh networking core in Rust — not based on EasyTier.</sub></p>
+
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
-  <a href="https://gitee.com/Ru_Liu/bin-core/releases"><img src="https://img.shields.io/badge/version-b1.0.0-orange.svg" alt="Version"></a>
-  <a href="https://gitee.com/Ru_Liu/bin-core/stargazers"><img src="https://gitee.com/Ru_Liu/bin-core/badge/star.svg?theme=dark" alt="Gitee Stars"></a>
-  <a href="https://gitee.com/Ru_Liu/bin-core/members"><img src="https://gitee.com/Ru_Liu/bin-core/badge/fork.svg?theme=dark" alt="Gitee Forks"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/houdun-binge/BinCore?color=blue" alt="License"></a>
+  <a href="https://github.com/houdun-binge/BinCore/releases"><img src="https://img.shields.io/badge/version-b1.0.0-orange" alt="Version"></a>
+  <a href="https://github.com/houdun-binge/BinCore/stargazers"><img src="https://img.shields.io/github/stars/houdun-binge/BinCore?style=flat&logo=github" alt="GitHub Stars"></a>
+  <a href="https://github.com/houdun-binge/BinCore/network/members"><img src="https://img.shields.io/github/forks/houdun-binge/BinCore?style=flat&logo=github" alt="GitHub Forks"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Rust"></a>
 </p>
 
 <p align="center">
   <a href="#30-秒认识-bincore">30 秒认识</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#典型场景我该怎么用">典型场景</a> ·
-  <a href="https://gitee.com/Ru_Liu/bin-core/wikis/首页">Gitee Wiki</a> ·
+  <a href="https://github.com/houdun-binge/BinCore/wiki/首页"><b>GitHub Wiki</b></a> ·
+  <a href="https://github.com/houdun-binge/BinCore/issues">Issues</a> ·
   <a href="#开源许可">Apache-2.0</a>
 </p>
 
-> **b1.0.0 · 受控试点版**
->
-> BinCore 是一个用 Rust 从零实现的加密组网内核，包含服务器端 `bincored` 与客户端/服务节点 `bincore`，**不基于 EasyTier**。它已经通过仓库内自动化回归、NAT/弱网模拟与本机真实 TLS/QUIC 回归，但**尚未完成独立安全审计、真实双机 Windows 驱动验收与长期公网弱网验收**。当前适合测试网、内部试点和受控环境，不应视为已完成生产安全认证的成品。
+> [!WARNING]
+> **b1.0.0 · 受控试点版。** BinCore 已通过自动化回归、NAT/弱网模拟与本机真实 TLS/QUIC 回归，但**尚未完成独立安全审计、真实双机 Windows 驱动验收与长期公网弱网验收**。当前适合测试网、内部试点与受控环境，不应视为已完成生产安全认证的成品。
 
 ## 目录
 
@@ -27,7 +29,7 @@
 - [架构一览](#架构一览)
 - [核心能力](#核心能力)
 - [快速开始](#快速开始)
-- [典型场景：我该怎么用](#典型场景我该怎么用)
+- [组网完成后如何使用](#组网完成后如何使用)
 - [运行模式](#运行模式)
 - [安全边界与上线门槛](#安全边界与上线门槛)
 - [构建与测试](#构建与测试)
@@ -42,29 +44,26 @@
 | 维度 | 说明 |
 | --- | --- |
 | 它是什么 | 自研加密内网穿透与异地组网内核，包含 `bincored` 服务器端与 `bincore` 客户端 / Service 角色 |
-| 它不是什么 | 不是 EasyTier 的封装或分支；不是已经通过独立安全审计的生产成品；不是账号制 SaaS |
+| 它不是什么 | 不是 EasyTier 的封装或分支；不是已通过独立安全审计的生产成品；不是账号制 SaaS |
 | 技术栈 | Rust；Windows 桌面客户端使用 TUN / TAP-Windows6；Linux 可单独运行 `bincored` |
 | 网络模型 | 默认 P2P 优先，失败自动回退 UDP / TLS / WSS / H2 / H3 / 轮询中继；可强制非 P2P 并限速 |
 | 目标规模 | 几台到几十台设备的受控网络、远程办公、异地访问 NAS/服务器、联机游戏与物联网接入 |
-| 当前版本 | **b1.0.0**，开源许可为 **Apache-2.0** |
+| 当前版本 | **b1.0.0**，Apache License 2.0 开源 |
 
 ## 架构一览
 
-```text
-                  ┌──────────────────────────────────────────────┐
-                  │            BinCore 原生加密 overlay          │
-                  │                                              │
-   Core A ────────┼──── P2P 直连（UDP / TCP / IPv6）────────── Core B
-   bincore run    │                  │                           bincore run
-                  │                  │ 打洞失败 / 强制中继          │
-                  │                  ▼                           │
-                  │      bincored 协调与中继服务器                │
-                  │    STUN · 发现 · 盲中继 · 受限网络中继        │
-                  │    多服务器故障切换 · 集群 / Raft             │
-                  └──────────────────────────────────────────────┘
-
-   可选扩展：Service 节点（无需 TUN） · TCP 代理（ARQ / KCP / QUIC）
-             WireGuard L3 边缘 · L2 网桥 · ACL · overlay-e2e · 撤销与换钥
+```mermaid
+flowchart LR
+    subgraph Overlay["BinCore 原生加密 overlay"]
+        A["Core A<br/>bincore run"]
+        B["Core B<br/>bincore run"]
+        S["bincored 协调与中继<br/>STUN · 发现 · 盲中继 · 集群"]
+        A <-->|"P2P 直连优先（UDP / TCP / IPv6）"| B
+        A -.->|"打洞失败 / 强制中继"| S
+        B -.-> S
+    end
+    E["可选扩展<br/>Service 节点 · TCP 代理 ARQ/KCP/QUIC<br/>WireGuard L3 边缘 · L2 网桥 · ACL · overlay-e2e"]
+    Overlay --- E
 ```
 
 核心二进制与角色：
@@ -75,6 +74,7 @@
 | Core 客户端 | `bincore run` | 创建 L3 TUN 或 L2 TAP，持有虚拟 IP，可主动访问其他节点，也可被访问 |
 | Service 节点 | `bincore service` | 不创建 TUN、不写系统路由，普通用户可运行；只暴露显式配置的端口给其他节点访问 |
 
+> [!NOTE]
 > `bincore service --config ...` 表示**节点角色**；`bincore service-install` 表示**安装 Windows 系统服务**，两者不是一回事。
 
 ## 核心能力
@@ -103,11 +103,8 @@
 - Core B：`10.144.0.3/16`
 - 同网络共享一份 `network.key`；每台节点使用**各自独立**的 `identity.key`、`virtual-ip` 与主机
 
-开始前确认：
-
-- 已从发布包解压出 `bin\bincore.exe` 与 `bin\bincored.exe`，或已把发布目录加入 `PATH` / 当前目录。
-- Windows Core 客户端需要管理员终端与匹配架构的 `wintun.dll`（发布包不附带驱动）；服务器和 Service 节点不需要。
-- 防火墙放行服务器 UDP `51820`；如果修改了监听端口，客户端 `rendezvous` 也要同步修改。
+> [!TIP]
+> 开始前确认：已从发布包解压出 `bin\bincore.exe` 与 `bin\bincored.exe`；Windows Core 客户端需要管理员终端与匹配架构的 `wintun.dll`（发布包不附带驱动）；服务器和 Service 节点不需要 Wintun；防火墙放行服务器 UDP `51820`。
 
 ### 第 1 步：启动服务器端 `bincored`
 
@@ -131,7 +128,7 @@ bincored.exe check --config bincored.conf
 bincored.exe --config bincored.conf
 ```
 
-Linux 服务器只需要 `bincored`，命令把 `bincored.exe` 换成 `./bincored` 即可；systemd 与升级步骤见[部署与升级](https://gitee.com/Ru_Liu/bin-core/wikis/部署与升级)。
+Linux 服务器只需要 `bincored`，把 `bincored.exe` 换成 `./bincored` 即可；systemd 与升级步骤见 [Wiki：部署与升级](https://github.com/houdun-binge/BinCore/wiki/部署与升级)。
 
 ### 第 2 步：生成共享网络密钥与节点身份
 
@@ -195,27 +192,28 @@ bincored.exe control --pipe bincore-relay status
 | `ping 10.144.0.3` | A 能 ping 通 B，反向同样通过 | Wintun、系统路由、Windows 防火墙、ACL |
 | `traffic` | 发送 / 接收计数随着 ping 或实际流量增长 | 是否进入正确实例、控制管道是否对应 |
 
+> [!IMPORTANT]
 > 若状态正常但业务不通，**不要先反复改密钥**。优先检查业务监听地址、主机防火墙、ACL 与代理白名单。
 
-完整步骤、Linux 服务器、静态直连、Service 节点与 `check` 输出解读见 [Wiki：快速开始](https://gitee.com/Ru_Liu/bin-core/wikis/快速开始)。
+完整步骤、Linux 服务器、静态直连、Service 节点与 `check` 输出解读见 [Wiki：快速开始](https://github.com/houdun-binge/BinCore/wiki/快速开始)。
 
-## 典型场景：我该怎么用
+## 组网完成后如何使用
 
-先按你的目标找到入口，不必一次开启全部能力：
+overlay 虚拟 IP 是 BinCore 新建的三层网络，不等同于任一节点的物理局域网。按目标选择入口：
 
 | 我想…… | 主要做法 | 详细说明 |
 | --- | --- | --- |
-| 访问对端主机上的 HTTP / SSH / 数据库 | 应用监听 `0.0.0.0` 或 overlay IP 后直接访问对端虚拟 IP；只监听 `127.0.0.1` 时走 TCP 代理 | [访问对方主机上的服务](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#1-访问对方主机上的服务) |
-| 访问对端所在局域网 | 在对端 Core 配置 `subnet-proxy = 192.168.50.0/24`，确认路由并在站点侧补齐回程路径 | [访问对方局域网子网](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#2-访问对方局域网子网) |
-| 被访问端不想用管理员权限 / 不想创建 TUN | 使用 `mode = service` + `bincore service --config ...`，只暴露显式端口 | [Service 节点与 TCP 代理](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#3-非特权-service-节点与-tcp-代理) |
-| 弱网下让 SSH / RDP 更稳定 | 入口配置 `protocol = kcp` 或 `quic`，出口配置对应 `kcp-listen` / `quic-listen` | [KCP 与 QUIC TCP 代理](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#4-kcp-与-quic-tcp-代理) |
-| 让官方 WireGuard 客户端接入 | Core 网关开启 `[wireguard]`，客户端连接独立 UDP 端口 | [WireGuard L3 边缘接入](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#5-wireguard-l3-边缘接入) |
-| UDP 不通，只能走 TCP / 443 / 代理 | 配置 TLS / WSS / H2 / H3 / 轮询中继候选 | [多服务器与受限网络中继](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#7-多服务器与受限网络中继) |
-| 只允许中继，并限制速率 | `p2p = false` + 至少一个中继 + 客户端或服务端限速策略 | [强制非 P2P 与流量控制](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#6-强制非-p2p-与流量控制) |
-| 按来源、目的和端口做访问控制 | 从 `default = deny` 开始逐条放行并验证双向业务 | [ACL 访问控制](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#8-acl-访问控制) |
-| 把节点安装成 Windows 系统服务 | 先 `check`，再 `service-install`，用 `service-status` 验收 | [Windows 服务安装与原位升级](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作#11-windows-服务安装与原位升级) |
+| 访问对端主机上的 HTTP / SSH / 数据库 | 应用监听 `0.0.0.0` 或 overlay IP 后直接访问对端虚拟 IP；只监听 `127.0.0.1` 时走 TCP 代理 | [访问对方主机上的服务](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#1-访问对方主机上的服务) |
+| 访问对端所在局域网 | 在对端 Core 配置 `subnet-proxy = 192.168.50.0/24`，确认路由并在站点侧补齐回程路径 | [访问对方局域网子网](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#2-访问对方局域网子网) |
+| 被访问端不想用管理员权限 / 不想创建 TUN | 使用 `mode = service` + `bincore service --config ...`，只暴露显式端口 | [Service 节点与 TCP 代理](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#3-非特权-service-节点与-tcp-代理) |
+| 弱网下让 SSH / RDP 更稳定 | 入口配置 `protocol = kcp` 或 `quic`，出口配置对应 `kcp-listen` / `quic-listen` | [KCP 与 QUIC TCP 代理](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#4-kcp-与-quic-tcp-代理) |
+| 让官方 WireGuard 客户端接入 | Core 网关开启 `[wireguard]`，客户端连接独立 UDP 端口 | [WireGuard L3 边缘接入](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#5-wireguard-l3-边缘接入) |
+| UDP 不通，只能走 TCP / 443 / 代理 | 配置 TLS / WSS / H2 / H3 / 轮询中继候选 | [多服务器与受限网络中继](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#7-多服务器与受限网络中继) |
+| 只允许中继，并限制速率 | `p2p = false` + 至少一个中继 + 客户端或服务端限速策略 | [强制非 P2P 与流量控制](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#6-强制非-p2p-与流量控制) |
+| 按来源、目的和端口做访问控制 | 从 `default = deny` 开始逐条放行并验证双向业务 | [ACL 访问控制](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#8-acl-访问控制) |
+| 把节点安装成 Windows 系统服务 | 先 `check`，再 `service-install`，用 `service-status` 验收 | [Windows 服务安装与原位升级](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作#11-windows-服务安装与原位升级) |
 
-完整配置、静态直连、多服务器、TLS/WSS/H2/H3/轮询中继、KCP/QUIC 代理、WireGuard、L2、撤销与换钥，请从 [Gitee Wiki 首页](https://gitee.com/Ru_Liu/bin-core/wikis/首页)进入。
+完整配置、静态直连、多服务器、TLS/WSS/H2/H3/轮询中继、KCP/QUIC 代理、WireGuard、L2、撤销与换钥，请从 [GitHub Wiki 首页](https://github.com/houdun-binge/BinCore/wiki/首页)进入。
 
 ## 运行模式
 
@@ -227,7 +225,8 @@ bincored.exe control --pipe bincore-relay status
 
 ## 安全边界与上线门槛
 
-> **重要：先看边界，再谈上线。**
+> [!CAUTION]
+> **先看边界，再谈上线。** b1.0.0 适合测试网、内部试点、实验室与受控环境验证；暂不应宣称已完成生产级安全认证、适用于所有对抗网络或具备电信级 SLA。
 
 - 默认是**逐跳加密**：中继服务器看不到业务载荷，但默认模式下的多跳 Core 可以读取经过它的 L3 明文。需要隐藏时启用 `overlay-e2e`，并要求路径节点都支持 `E2E`；它与 L2 / 广播组播及中间节点 L3 ACL 存在互斥或限制。
 - `network.key` 是**共享组网密钥**，不能替代节点独立私钥；ACL 默认全部允许，`overlay-e2e` 默认关闭。部署时请按最小权限显式配置。
@@ -235,18 +234,15 @@ bincored.exe control --pipe bincore-relay status
 - 尚未完成：独立密码学 / 渗透 / 供应链审计、真实双机 Windows Wintun/TAP-Windows6 与 SCM 升级回滚实网验收、真实 CDN/WAF 受限中继验收、长期复杂公网弱网与对称 NAT 基线。
 - 原生组网仅限兼容 BinCore 节点；WireGuard 是 Core 上的静态 L3 边缘入口，使用者 ID / 数据库准入与自动密钥发放尚未实现。
 
-**b1.0.0 适合：** 测试网、内部试点、实验室与受控环境验证。  
-**暂不应宣称：** 已完成生产级安全认证、适用于所有对抗网络或具备电信级 SLA。
-
-正式部署前请按[部署与升级](docs/deployment.md#8-上线门槛)与 [Wiki：安全模型](https://gitee.com/Ru_Liu/bin-core/wikis/安全模型)逐项核对。
+正式部署前请按[部署与上线门槛](docs/deployment.md#8-上线门槛)与 [Wiki：安全模型](https://github.com/houdun-binge/BinCore/wiki/安全模型)逐项核对。
 
 ## 构建与测试
 
 获取源码：
 
 ```bash
-git clone https://gitee.com/Ru_Liu/bin-core.git
-cd bin-core
+git clone https://github.com/houdun-binge/BinCore.git
+cd BinCore
 ```
 
 Windows x64 使用仓库固定工具链（见 `rust-toolchain.toml` 与 `.cargo/config.toml`）：
@@ -272,31 +268,38 @@ RUSTUP_TOOLCHAIN=stable cargo build --release --locked -p bincore-server --bin b
 
 `verify-release.ps1` 校验清单、文件大小与逐文件 SHA-256，并执行 `--version` / `--help` 烟雾检查。哈希只证明完整性，不等同于 Authenticode 发布者身份；正式分发前仍需使用受控组织证书签名。
 
+<details>
+<summary><b>展开：完整测试矩阵与性能基准入口</b></summary>
+
+默认自动化回归之外，仓库还提供公网中继、本机 NAT 模拟、L2/发现/QUIC、弱网、延迟、轮询/H2/H3、Raft 进程级故障切换和 WireGuard 互操作测试。测试环境变量、逐条命令与结果解读见 [Wiki：测试与性能](https://github.com/houdun-binge/BinCore/wiki/测试与性能) 或 [使用手册](docs/user-guide.md)。
+
+</details>
+
 ## 文档地图
 
 | 想查什么 | 去哪里 |
 | --- | --- |
-| 第一次部署、三节点跑通 | [Gitee Wiki：快速开始](https://gitee.com/Ru_Liu/bin-core/wikis/快速开始) |
-| 按场景找配置与步骤 | [Gitee Wiki：典型场景与操作](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作) |
-| 命令参数、输出含义、退出码 | [Gitee Wiki：命令与日常操作参考](https://gitee.com/Ru_Liu/bin-core/wikis/命令与日常操作参考) |
-| 配置字段、约束与优先级 | [Gitee Wiki：配置参考](https://gitee.com/Ru_Liu/bin-core/wikis/配置参考) |
-| 打洞、NAT、IPv6 与中继回退 | [Gitee Wiki：网络与 NAT 穿透](https://gitee.com/Ru_Liu/bin-core/wikis/网络与NAT穿透) |
-| 长期部署、升级回滚、权限与备份 | [Gitee Wiki：部署与升级](https://gitee.com/Ru_Liu/bin-core/wikis/部署与升级) |
-| 安全边界、密钥、ACL 与审计缺口 | [Gitee Wiki：安全模型](https://gitee.com/Ru_Liu/bin-core/wikis/安全模型) |
-| 自动化测试、公网验收与性能 | [Gitee Wiki：测试与性能](https://gitee.com/Ru_Liu/bin-core/wikis/测试与性能) |
-| 故障定位顺序与常见问题 | [Gitee Wiki：故障排查](https://gitee.com/Ru_Liu/bin-core/wikis/故障排查) |
-| 当前限制与路线图 | [Gitee Wiki：已知边界与路线图](https://gitee.com/Ru_Liu/bin-core/wikis/已知边界与路线图) |
-| 参与开发与发布 Wiki | [Gitee Wiki：贡献与开发](https://gitee.com/Ru_Liu/bin-core/wikis/贡献与开发) |
-| 完整配置与实现细节 | [使用手册](docs/user-guide.md) · [架构设计](docs/architecture.md) · [协议规范](docs/protocol.md) |
+| 第一次部署、三节点跑通 | [Wiki：快速开始](https://github.com/houdun-binge/BinCore/wiki/快速开始) |
+| 按场景找配置与步骤 | [Wiki：典型场景与操作](https://github.com/houdun-binge/BinCore/wiki/典型场景与操作) |
+| 命令参数、输出含义、退出码 | [Wiki：命令与日常操作参考](https://github.com/houdun-binge/BinCore/wiki/命令与日常操作参考) |
+| 配置字段、约束与优先级 | [Wiki：配置参考](https://github.com/houdun-binge/BinCore/wiki/配置参考) |
+| 打洞、NAT、IPv6 与中继回退 | [Wiki：网络与 NAT 穿透](https://github.com/houdun-binge/BinCore/wiki/网络与NAT穿透) |
+| 长期部署、升级回滚、权限与备份 | [Wiki：部署与升级](https://github.com/houdun-binge/BinCore/wiki/部署与升级) |
+| 安全边界、密钥、ACL 与审计缺口 | [Wiki：安全模型](https://github.com/houdun-binge/BinCore/wiki/安全模型) |
+| 自动化测试、公网验收与性能 | [Wiki：测试与性能](https://github.com/houdun-binge/BinCore/wiki/测试与性能) |
+| 故障定位顺序与常见问题 | [Wiki：故障排查](https://github.com/houdun-binge/BinCore/wiki/故障排查) |
+| 当前限制与路线图 | [Wiki：已知边界与路线图](https://github.com/houdun-binge/BinCore/wiki/已知边界与路线图) |
+| 参与开发与发布 Wiki | [Wiki：贡献与开发](https://github.com/houdun-binge/BinCore/wiki/贡献与开发) |
+| 完整配置与实现细节 | [使用手册](docs/user-guide.md) · [架构设计](docs/architecture.md) · [部署文档](docs/deployment.md) · [协议规范](docs/protocol.md) |
 
 ## 参与贡献
 
-欢迎通过 [Gitee Issues](https://gitee.com/Ru_Liu/bin-core/issues) 反馈问题，或提交经过验证的 Pull Request：
+欢迎通过 [GitHub Issues](https://github.com/houdun-binge/BinCore/issues) 反馈问题，或提交经过验证的 Pull Request：
 
 - 提交前运行相关 `cargo test` 与配置 `check` 预检。
 - 保持协议兼容性纪律；涉及线格式、能力位或配置字段的改动要说明兼容影响。
 - 不在配置、日志、测试、Issue 或提交记录中写入真实服务器地址、密码、私钥、Token 或用户数据。
-- 文档改动同步检查 `docs/`、`wiki/` 与 README 中的结论是否一致。
+- 文档改动同步检查 `docs/`、Wiki 与 README 中的结论是否一致。
 
 ## 开源许可
 
@@ -306,4 +309,4 @@ BinCore 使用 [Apache License 2.0](LICENSE) 开源，允许在遵守许可证�
 
 ---
 
-<p align="center"><sub>BinCore · 自研加密组网内核 · Apache-2.0 · <a href="https://gitee.com/Ru_Liu/bin-core">Gitee 仓库</a> · <a href="https://gitee.com/Ru_Liu/bin-core/wikis/首页">Gitee Wiki</a></sub></p>
+<p align="center"><sub>BinCore · 自研加密组网内核 · Apache-2.0 · <a href="https://github.com/houdun-binge/BinCore">GitHub 仓库</a> · <a href="https://github.com/houdun-binge/BinCore/wiki/首页">GitHub Wiki</a> · <a href="https://github.com/houdun-binge/BinCore/issues">问题反馈</a></sub></p>
