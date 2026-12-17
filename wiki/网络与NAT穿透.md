@@ -1,5 +1,9 @@
 # 网络与 NAT 穿透
 
+> 📍 **当前位置：** [BinCore Wiki](https://gitee.com/Ru_Liu/bin-core/wikis/首页) › 配置与网络 › 网络与 NAT 穿透  
+> 🎯 **适合：** 想理解 P2P 优先级、打洞过程、IPv6、UPnP/NAT-PMP 与中继回退的网络管理员。  
+> 🔗 **相关页面：** [配置参考](https://gitee.com/Ru_Liu/bin-core/wikis/配置参考) · [故障排查](https://gitee.com/Ru_Liu/bin-core/wikis/故障排查) · [典型场景与操作](https://gitee.com/Ru_Liu/bin-core/wikis/典型场景与操作)
+
 BinCore 默认采用 P2P 优先策略：先尝试最低延迟和最高吞吐的可达路径，失败时自动回退中继。理解候选、NAT 类型和中继族的关系，比只打开一个“打洞开关”更重要。
 
 ## 1. 路径优先级和会话模型
@@ -206,3 +210,11 @@ QUIC 代理（`quic-listen` / `protocol = quic`）与节点间 QUIC 是两套用
 6. 最后再启用 `multipath`、`overlay-e2e` 或 L2 等高级组合，避免同时改变多个变量。
 
 具体命令和异常处理见[故障排查](https://gitee.com/Ru_Liu/bin-core/wikis/故障排查)。
+
+---
+
+## 继续阅读
+
+| 上一页 | 返回 | 下一页 |
+| --- | --- | --- |
+| [配置参考](https://gitee.com/Ru_Liu/bin-core/wikis/配置参考) | [BinCore Wiki](https://gitee.com/Ru_Liu/bin-core/wikis/首页) | [部署与升级](https://gitee.com/Ru_Liu/bin-core/wikis/部署与升级) |
