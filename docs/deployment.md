@@ -2,7 +2,7 @@
 
 本文面向在 Windows 主机部署 `bincore` Core/Service 节点和 `bincored` 协调/中继
 服务器，并给出最小上线检查表。协议和配置字段分别见 `protocol.md` 与仓库
-`README.md`。
+`docs/user-guide.md`。
 
 ## 1. 发布包与完整性
 

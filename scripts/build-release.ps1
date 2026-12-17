@@ -123,12 +123,15 @@ foreach ($directory in @("bin", "deploy", "docs", "drivers", "tools")) {
 
 Copy-Item -LiteralPath (Join-Path $artifactRoot "bincore.exe") -Destination (Join-Path $stage "bin\bincore.exe")
 Copy-Item -LiteralPath (Join-Path $artifactRoot "bincored.exe") -Destination (Join-Path $stage "bin\bincored.exe")
+Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $stage "LICENSE")
 Copy-Item -LiteralPath (Join-Path $repoRoot "deploy\bincored.conf.example") -Destination (Join-Path $stage "deploy\bincored.conf.example")
 Copy-Item -LiteralPath (Join-Path $repoRoot "deploy\bincored.service") -Destination (Join-Path $stage "deploy\bincored.service")
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination (Join-Path $stage "README.md")
+Copy-Item -LiteralPath (Join-Path $repoRoot "docs\user-guide.md") -Destination (Join-Path $stage "docs\user-guide.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\architecture.md") -Destination (Join-Path $stage "docs\architecture.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\protocol.md") -Destination (Join-Path $stage "docs\protocol.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\deployment.md") -Destination (Join-Path $stage "docs\deployment.md")
+Copy-Item -LiteralPath (Join-Path $repoRoot "wiki") -Destination (Join-Path $stage "wiki") -Recurse
 Copy-Item -LiteralPath (Join-Path $repoRoot "scripts\verify-release.ps1") -Destination (Join-Path $stage "tools\verify-release.ps1")
 Copy-Item -LiteralPath (Join-Path $repoRoot "scripts\upgrade-bincored.sh") -Destination (Join-Path $stage "tools\upgrade-bincored.sh")
 
@@ -159,6 +162,8 @@ BinCore $displayVersion ($target, release)
 5. Verify the extracted archive with tools\verify-release.ps1 before deployment.
 6. Linux bincored hosts can use tools\upgrade-bincored.sh with the full deployment
    guide in docs\deployment.md.
+7. Offline usage guides are available from README.md and wiki\首页.md.
+8. BinCore is licensed under the Apache License, Version 2.0; see LICENSE.
 "@
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $stage "RELEASE.txt"), $releaseNotes, $utf8)
