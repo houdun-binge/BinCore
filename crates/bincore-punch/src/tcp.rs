@@ -142,16 +142,112 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn reserve_port() -> u16 {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+    fn reserve_ports_v4() -> (u16, u16) {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        (
+            first.local_addr().unwrap().port(),
+            second.local_addr().unwrap().port(),
+        )
+    }
+
+    fn reserve_ports_v6() -> Option<(u16, u16)> {
+        let first = std::net::TcpListener::bind("[::1]:0").ok()?;
+        let second = std::net::TcpListener::bind("[::1]:0").ok()?;
+        Some((
+            first.local_addr().unwrap().port(),
+            second.local_addr().unwrap().port(),
+        ))
+    }
+
+    async fn punch_until_peer_listens(
+        local_port: u16,
+        remote: SocketAddr,
+    ) -> (TcpPunchResult, tokio::net::TcpStream, SocketAddr) {
+        let punch = tokio::spawn(async move {
+            tcp_punch(
+                local_port,
+                &[remote],
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let listener = tokio::net::TcpListener::bind(remote)
+            .await
+            .unwrap();
+        let (accepted, peer) =
+            timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let punched = punch.await.unwrap().expect("tcp punch");
+        (punched, accepted, peer)
     }
 
     #[tokio::test]
+    async fn fixed_port_punch_retries_until_peer_listens() {
+        let (port_a, port_b) = reserve_ports_v4();
+        let addr_b: SocketAddr =
+            format!("127.0.0.1:{port_b}").parse().unwrap();
+        let (mut punched, mut accepted, peer) =
+            punch_until_peer_listens(port_a, addr_b).await;
+        assert_eq!(
+            peer,
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port_a)
+        );
+        assert_eq!(punched.peer_addr, addr_b);
+        punched.stream.write_all(b"ping").await.unwrap();
+        let mut buffer = [0u8; 4];
+        accepted.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"ping");
+        accepted.write_all(b"pong").await.unwrap();
+        punched.stream.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"pong");
+    }
+
+    #[tokio::test]
+    async fn fixed_port_punch_retries_until_ipv6_peer_listens() {
+        let Some((port_a, port_b)) = reserve_ports_v6() else {
+            return;
+        };
+        let addr_b: SocketAddr =
+            format!("[::1]:{port_b}").parse().unwrap();
+        let (mut punched, mut accepted, peer) =
+            punch_until_peer_listens(port_a, addr_b).await;
+        assert_eq!(
+            peer,
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port_a)
+        );
+        assert_eq!(punched.peer_addr, addr_b);
+        punched.stream.write_all(b"v6").await.unwrap();
+        let mut buffer = [0u8; 2];
+        accepted.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"v6");
+    }
+
+    #[tokio::test]
+    async fn punch_reports_timeout_without_a_peer() {
+        let (port_a, port_b) = reserve_ports_v4();
+        let addr_b: SocketAddr =
+            format!("127.0.0.1:{port_b}").parse().unwrap();
+        let error = tcp_punch(
+            port_a,
+            &[addr_b],
+            Duration::from_millis(150),
+            Duration::from_millis(50),
+        )
+        .await
+        .err()
+        .expect("expected timeout");
+        assert!(matches!(error, PunchError::TcpTimeout { .. }));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn simultaneous_open_connects_two_bound_ports() {
-        let port_a = reserve_port();
-        let port_b = reserve_port();
+        let (port_a, port_b) = reserve_ports_v4();
         let addr_a: SocketAddr = format!("127.0.0.1:{port_a}").parse().unwrap();
         let addr_b: SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
         let config_timeout = Duration::from_secs(3);
@@ -184,18 +280,12 @@ mod tests {
         assert_eq!(b.peer_addr, addr_a);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn simultaneous_open_connects_two_bound_ipv6_ports() {
-        let Ok(first) = std::net::TcpListener::bind("[::1]:0") else {
+        let Some((port_a, port_b)) = reserve_ports_v6() else {
             return;
         };
-        let Ok(second) = std::net::TcpListener::bind("[::1]:0") else {
-            return;
-        };
-        let port_a = first.local_addr().unwrap().port();
-        let port_b = second.local_addr().unwrap().port();
-        drop(first);
-        drop(second);
         let addr_a: SocketAddr =
             format!("[::1]:{port_a}").parse().unwrap();
         let addr_b: SocketAddr =

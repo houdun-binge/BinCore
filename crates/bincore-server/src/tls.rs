@@ -14,6 +14,7 @@ use bincore_relay::{
     WebSocketRole, TLS_ALPN, TLS_H2_ALPN, TLS_WEB_ALPN,
 };
 use bincore_signal::RelayEnvelope;
+use bytes::Bytes;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -285,7 +286,7 @@ fn is_private_or_loopback(ip: IpAddr) -> bool {
 }
 
 pub(crate) struct TlsServerEvent {
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
     pub source: SocketAddr,
     pub reply: mpsc::Sender<RelayWireMessage>,
 }
@@ -524,30 +525,46 @@ impl TlsHub {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn forward(
         &self,
         network_id: [u8; 16],
-        envelope: RelayEnvelope,
+        envelope: &RelayEnvelope,
     ) -> RelayForwardOutcome {
-        if self.is_revoked(network_id, envelope.src)
-            || self.is_revoked(network_id, envelope.dst)
+        let relay = Bytes::from(envelope.encode());
+        self.forward_shared(
+            network_id,
+            envelope.src,
+            envelope.dst,
+            relay,
+        )
+        .await
+    }
+
+    pub(crate) async fn forward_shared(
+        &self,
+        network_id: [u8; 16],
+        source: NodeId,
+        destination: NodeId,
+        relay: Bytes,
+    ) -> RelayForwardOutcome {
+        if self.is_revoked(network_id, source)
+            || self.is_revoked(network_id, destination)
         {
             return RelayForwardOutcome::Rejected;
         }
         let peers = self.peers.lock().await;
-        let Some(entries) = peers.get(&(network_id, envelope.dst)) else {
+        let Some(entries) = peers.get(&(network_id, destination)) else {
             return RelayForwardOutcome::NoDestination;
         };
-        let relay = envelope.encode();
         let senders: Vec<_> =
             entries.values().map(|entry| entry.sender.clone()).collect();
         let bytes = relay.len();
-        let source = envelope.src;
         let traffic = Arc::clone(&self.traffic);
         let revocations = self.revocations.clone();
         let job: crate::relay_policy::RelayJob = Box::new(move || {
             if revocations.is_revoked(network_id, source)
-                || revocations.is_revoked(network_id, envelope.dst)
+                || revocations.is_revoked(network_id, destination)
             {
                 return false;
             }
@@ -571,7 +588,7 @@ impl TlsHub {
         });
         match self.traffic.submit_at(
             std::time::Instant::now(),
-            envelope.src,
+            source,
             Some(network_id),
             bytes,
             job,
@@ -592,30 +609,41 @@ impl TlsHub {
         &self,
         network_id: [u8; 16],
         node_id: NodeId,
-        payload: &[u8],
+        payload: Bytes,
     ) {
-        let Ok(envelope) = RelayEnvelope::decode(payload) else {
+        let Ok((source, destination)) =
+            RelayEnvelope::decode_endpoints(&payload)
+        else {
             return;
         };
-        if envelope.src != node_id || envelope.src == envelope.dst {
+        if source != node_id || source == destination {
             return;
         }
-        match self.forward(network_id, envelope.clone()).await {
+        let relay = payload;
+        match self
+            .forward_shared(
+                network_id,
+                source,
+                destination,
+                relay.clone(),
+            )
+            .await
+        {
             RelayForwardOutcome::NoDestination => {
                 if let Some(cluster) = &self.cluster_relay {
-                    if self.is_revoked(network_id, envelope.src)
-                        || self.is_revoked(network_id, envelope.dst)
+                    if self.is_revoked(network_id, source)
+                        || self.is_revoked(network_id, destination)
                     {
                         return;
                     }
                     let owner = self
-                        .relay_owner(network_id, envelope.dst)
+                        .relay_owner(network_id, destination)
                         .await
                         .flatten();
                     if owner != Some(cluster.server_id()) {
                         let _ = cluster.forward(
                             network_id,
-                            payload.to_vec(),
+                            relay,
                             owner,
                         );
                     }
@@ -950,7 +978,7 @@ where
                 hub.forward_relay_payload(
                     network_id,
                     node_id,
-                    &payload,
+                    payload,
                 )
                 .await;
             }
@@ -1066,7 +1094,7 @@ mod tests {
             payload: vec![1, 2, 3],
         };
         assert_eq!(
-            hub.forward(network, envelope).await,
+            hub.forward(network, &envelope).await,
             RelayForwardOutcome::Delivered
         );
 
@@ -1103,7 +1131,7 @@ mod tests {
         assert_eq!(
             hub.forward(
                 network,
-                RelayEnvelope {
+                &RelayEnvelope {
                     src: source,
                     dst: destination,
                     payload: vec![4, 5, 6],

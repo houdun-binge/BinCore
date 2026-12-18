@@ -7,7 +7,7 @@ use std::time::Duration;
 use bincore_client::{Node, NodeConfig};
 use bincore_crypto::Identity;
 use bincore_tun::memory_tun;
-use tokio::net::UdpSocket;
+use socket2::{Domain, Protocol, Socket, Type};
 
 fn build_ipv4(
     source: Ipv4Addr,
@@ -34,12 +34,36 @@ fn build_ipv4(
     packet
 }
 
+fn bind_probe(
+    address: SocketAddr,
+    only_v6: bool,
+) -> std::io::Result<std::net::UdpSocket> {
+    let domain = if address.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if address.is_ipv6() {
+        socket.set_only_v6(only_v6)?;
+    }
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
 async fn reserve_dual_port() -> u16 {
     loop {
-        let ipv6 = UdpSocket::bind("[::]:0").await.unwrap();
+        let Ok(ipv6) = bind_probe(
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+            true,
+        ) else {
+            continue;
+        };
         let port = ipv6.local_addr().unwrap().port();
-        let Ok(ipv4) =
-            UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port))).await
+        let Ok(ipv4) = bind_probe(
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+            false,
+        )
         else {
             continue;
         };

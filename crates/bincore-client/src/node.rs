@@ -473,32 +473,8 @@ impl Node {
                 )
                 .await;
         }
-        let mut extra_rx = self.socket_extra.clone().map(|socket| {
-            let (sender, receiver) =
-                mpsc::channel::<(Vec<u8>, SocketAddr)>(256);
-            tokio::spawn(async move {
-                let mut buffer = vec![0u8; 65_536];
-                loop {
-                    match socket.recv_from(&mut buffer).await {
-                        Ok((length, from)) => {
-                            if sender
-                                .send((buffer[..length].to_vec(), from))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(50))
-                                .await;
-                        }
-                    }
-                }
-            });
-            receiver
-        });
         let mut buffer = vec![0u8; 65_536];
+        let mut extra_buffer = vec![0u8; 65_536];
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let run_result: Result<(), ClientError> = async {
@@ -509,22 +485,30 @@ impl Node {
                 tokio::select! {
                     result = self.socket.recv_from(&mut buffer) => {
                         if let Ok((n, from)) = result {
-                            let data = buffer[..n].to_vec();
-                            let actions = self.state.handle_datagram(Instant::now(), &data, from);
+                            let actions = self.state.handle_datagram(
+                                Instant::now(),
+                                &buffer[..n],
+                                from,
+                            );
                             self.execute(actions, &mut overlay_router, &relay_pool).await?;
                         }
                     }
-                    Some((data, from)) = recv_optional_bounded(&mut extra_rx) => {
-                        let actions = self.state.handle_datagram(
-                            Instant::now(),
-                            &data,
-                            from,
-                        );
-                        self.execute(
-                            actions,
-                            &mut overlay_router,
-                            &relay_pool,
-                        ).await?;
+                    result = recv_optional_udp(
+                        &self.socket_extra,
+                        &mut extra_buffer,
+                    ) => {
+                        if let Ok((n, from)) = result {
+                            let actions = self.state.handle_datagram(
+                                Instant::now(),
+                                &extra_buffer[..n],
+                                from,
+                            );
+                            self.execute(
+                                actions,
+                                &mut overlay_router,
+                                &relay_pool,
+                            ).await?;
+                        }
                     }
                     packet = recv_optional(&mut tun_rx) => {
                         let Some(packet) = packet else {
@@ -568,6 +552,9 @@ impl Node {
                                     );
                                 }
                             }
+                        }
+                        if let Some(handle) = &self.peer_quic_handle {
+                            handle.release_receive_buffer(data);
                         }
                         self.execute(actions, &mut overlay_router, &relay_pool).await?;
                     }
@@ -841,13 +828,13 @@ impl Node {
                     to,
                     data,
                 } => {
-                    let handled = self
-                        .peer_quic_handle
-                        .as_ref()
-                        .is_some_and(|handle| {
-                            handle.try_send(node_id, to, &data)
-                        });
-                    if !handled {
+                    if let Some(handle) = &self.peer_quic_handle {
+                        if let Err(data) =
+                            handle.try_send(node_id, to, data)
+                        {
+                            self.send_udp(&data, to).await;
+                        }
+                    } else {
                         self.send_udp(&data, to).await;
                     }
                 }
@@ -1008,6 +995,16 @@ async fn recv_optional_bounded<T>(
 ) -> Option<T> {
     match receiver {
         Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_optional_udp(
+    socket: &Option<Arc<UdpSocket>>,
+    buffer: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match socket.as_deref() {
+        Some(socket) => socket.recv_from(buffer).await,
         None => std::future::pending().await,
     }
 }

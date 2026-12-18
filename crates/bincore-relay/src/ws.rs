@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use bytes::Bytes;
 use rand::RngCore;
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
@@ -36,7 +37,7 @@ pub enum RelayFraming {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebSocketMessage {
-    Binary(Vec<u8>),
+    Binary(Bytes),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close(Vec<u8>),
@@ -189,7 +190,9 @@ impl WebSocketReader {
                     fragment.extend_from_slice(&payload);
                     if fin {
                         return Ok(WebSocketMessage::Binary(
-                            self.fragmented.take().unwrap_or_default(),
+                            Bytes::from(
+                                self.fragmented.take().unwrap_or_default(),
+                            ),
                         ));
                     }
                 }
@@ -207,7 +210,9 @@ impl WebSocketReader {
                         ));
                     }
                     if fin {
-                        return Ok(WebSocketMessage::Binary(payload));
+                        return Ok(WebSocketMessage::Binary(
+                            Bytes::from(payload),
+                        ));
                     }
                     self.fragmented = Some(payload);
                 }
@@ -242,7 +247,7 @@ pub async fn read_wire_message<R: AsyncRead + Unpin>(
         (Some(websocket), RelayFraming::WebSocket) => {
             match websocket.read(reader).await? {
                 WebSocketMessage::Binary(payload) => {
-                    TlsFrame::decode(&payload)
+                    TlsFrame::decode_owned(payload)
                         .map(RelayWireMessage::Frame)
                 }
                 WebSocketMessage::Ping(payload) => {
@@ -276,10 +281,21 @@ pub async fn write_wire_message<W: AsyncWrite + Unpin>(
             "WebSocket control message on a raw TLS relay".to_string(),
         )),
         (RelayFraming::WebSocket, RelayWireMessage::Frame(frame)) => {
-            write_websocket_message(
+            let header = frame.encode_header()?;
+            let (payload_parts, payload_count) = frame.encoded_parts();
+            let mut parts: [&[u8]; 5] = [&[], &[], &[], &[], &[]];
+            parts[0] = &header;
+            for (target, source) in parts[1..=payload_count]
+                .iter_mut()
+                .zip(&payload_parts[..payload_count])
+            {
+                *target = source;
+            }
+            write_websocket_parts(
                 writer,
                 role,
-                &WebSocketMessage::Binary(frame.encode()?),
+                0x2,
+                &parts[..=payload_count],
             )
             .await
         }
@@ -287,50 +303,46 @@ pub async fn write_wire_message<W: AsyncWrite + Unpin>(
             RelayFraming::WebSocket,
             RelayWireMessage::WebSocketPing(payload),
         ) => {
-            write_websocket_message(
-                writer,
-                role,
-                &WebSocketMessage::Ping(payload.clone()),
-            )
-            .await
+            if payload.len() > 125 {
+                return Err(RelayError::WebSocket(
+                    "ping payload exceeds 125 bytes".to_string(),
+                ));
+            }
+            write_websocket_parts(writer, role, 0x9, &[payload]).await
         }
         (
             RelayFraming::WebSocket,
             RelayWireMessage::WebSocketPong(payload),
         ) => {
-            write_websocket_message(
-                writer,
-                role,
-                &WebSocketMessage::Pong(payload.clone()),
-            )
-            .await
+            if payload.len() > 125 {
+                return Err(RelayError::WebSocket(
+                    "pong payload exceeds 125 bytes".to_string(),
+                ));
+            }
+            write_websocket_parts(writer, role, 0xa, &[payload]).await
         }
         (
             RelayFraming::WebSocket,
             RelayWireMessage::WebSocketClose(payload),
         ) => {
-            write_websocket_message(
-                writer,
-                role,
-                &WebSocketMessage::Close(payload.clone()),
-            )
-            .await
+            if payload.len() > 125 || payload.len() == 1 {
+                return Err(RelayError::WebSocket(
+                    "invalid close frame payload".to_string(),
+                ));
+            }
+            write_websocket_parts(writer, role, 0x8, &[payload]).await
         }
     }
 }
 
+#[cfg(test)]
 pub async fn write_websocket_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     role: WebSocketRole,
     message: &WebSocketMessage,
 ) -> Result<(), RelayError> {
     let (opcode, payload) = match message {
-        WebSocketMessage::Binary(payload) => {
-            if payload.len() > WEBSOCKET_MAX_MESSAGE_LEN {
-                return Err(RelayError::FrameTooLarge);
-            }
-            (0x2, payload.as_slice())
-        }
+        WebSocketMessage::Binary(payload) => (0x2, payload.as_ref()),
         WebSocketMessage::Ping(payload) => {
             if payload.len() > 125 {
                 return Err(RelayError::WebSocket(
@@ -356,42 +368,71 @@ pub async fn write_websocket_message<W: AsyncWrite + Unpin>(
             (0x8, payload.as_slice())
         }
     };
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | opcode);
+    write_websocket_parts(writer, role, opcode, &[payload]).await
+}
+
+async fn write_websocket_parts<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    role: WebSocketRole,
+    opcode: u8,
+    parts: &[&[u8]],
+) -> Result<(), RelayError> {
+    let payload_len = parts
+        .iter()
+        .try_fold(0usize, |total, part| total.checked_add(part.len()))
+        .ok_or(RelayError::FrameTooLarge)?;
+    if opcode == 0x2 && payload_len > WEBSOCKET_MAX_MESSAGE_LEN {
+        return Err(RelayError::FrameTooLarge);
+    }
+    let mut header = [0u8; 14];
+    let mut header_len = 2usize;
+    header[0] = 0x80 | opcode;
     let mask_bit = if role == WebSocketRole::Client {
         0x80
     } else {
         0
     };
-    match payload.len() {
-        0..=125 => header.push(mask_bit | payload.len() as u8),
+    match payload_len {
+        0..=125 => header[1] = mask_bit | payload_len as u8,
         126..=65_535 => {
-            header.push(mask_bit | 126);
-            header.extend_from_slice(
-                &(payload.len() as u16).to_be_bytes(),
+            header[1] = mask_bit | 126;
+            header[2..4].copy_from_slice(
+                &(payload_len as u16).to_be_bytes(),
             );
+            header_len = 4;
         }
         _ => {
-            header.push(mask_bit | 127);
-            header.extend_from_slice(
-                &(payload.len() as u64).to_be_bytes(),
+            header[1] = mask_bit | 127;
+            header[2..10].copy_from_slice(
+                &(payload_len as u64).to_be_bytes(),
             );
+            header_len = 10;
         }
     }
-    let mut masked = Vec::new();
-    if role == WebSocketRole::Client {
-        let mut mask = [0u8; 4];
+    let mut mask = [0u8; 4];
+    let mask_enabled = role == WebSocketRole::Client;
+    if mask_enabled {
         rand::rngs::OsRng.fill_bytes(&mut mask);
-        header.extend_from_slice(&mask);
-        masked.extend(payload.iter().enumerate().map(
-            |(index, byte)| byte ^ mask[index % 4],
-        ));
+        header[header_len..header_len + 4].copy_from_slice(&mask);
+        header_len += 4;
     }
-    writer.write_all(&header).await?;
-    if masked.is_empty() {
-        writer.write_all(payload).await?;
+    writer.write_all(&header[..header_len]).await?;
+    if !mask_enabled {
+        for part in parts {
+            writer.write_all(part).await?;
+        }
     } else {
-        writer.write_all(&masked).await?;
+        let mut buffer = [0u8; 4_096];
+        let mut mask_offset = 0usize;
+        for part in parts {
+            for chunk in part.chunks(buffer.len()) {
+                for (index, byte) in chunk.iter().enumerate() {
+                    buffer[index] = byte ^ mask[(mask_offset + index) & 3];
+                }
+                writer.write_all(&buffer[..chunk.len()]).await?;
+                mask_offset = (mask_offset + chunk.len()) & 3;
+            }
+        }
     }
     writer.flush().await?;
     Ok(())
@@ -728,7 +769,7 @@ mod tests {
         let second = reader.read(&mut server).await.unwrap();
         assert_eq!(
             second,
-            WebSocketMessage::Binary(b"frag".to_vec())
+            WebSocketMessage::Binary(b"frag".to_vec().into())
         );
         task.await.unwrap();
     }
@@ -750,7 +791,9 @@ mod tests {
             write_websocket_message(
                 &mut server,
                 WebSocketRole::Server,
-                &WebSocketMessage::Binary(vec![0xa5; 180_000]),
+                &WebSocketMessage::Binary(
+                    vec![0xa5; 180_000].into(),
+                ),
             )
             .await
             .unwrap();
@@ -765,7 +808,7 @@ mod tests {
         write_websocket_message(
             &mut client,
             WebSocketRole::Client,
-            &WebSocketMessage::Binary(vec![0x5a; 200_000]),
+            &WebSocketMessage::Binary(vec![0x5a; 200_000].into()),
         )
         .await
         .unwrap();

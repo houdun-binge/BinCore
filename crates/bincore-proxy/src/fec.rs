@@ -78,15 +78,6 @@ impl FecEncoder {
         self.flush_group()
     }
 
-    pub fn flush_now(&mut self) -> Option<Vec<u8>> {
-        if self.members.len() < 2 {
-            self.members.clear();
-            self.group_started = None;
-            return None;
-        }
-        self.flush_group()
-    }
-
     fn flush_group(&mut self) -> Option<Vec<u8>> {
         if self.members.is_empty() {
             return None;
@@ -147,12 +138,9 @@ impl FecDecoder {
         }
     }
 
+    #[cfg(test)]
     pub fn recovered(&self) -> u64 {
         self.recovered
-    }
-
-    pub fn duplicates(&self) -> u64 {
-        self.duplicates
     }
 
     /// 输入一个 FEC 数据帧或校验帧，返回立即可交付给 KCP 的原始数据报列表。

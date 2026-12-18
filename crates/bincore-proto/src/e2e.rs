@@ -35,8 +35,18 @@ pub struct E2eEnvelope {
     pub body: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct E2eHeader {
+    pub kind: E2eKind,
+    pub ttl: u8,
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub destination: IpAddr,
+    pub header_len: usize,
+}
+
 impl E2eEnvelope {
-    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         if self.ttl == 0 || self.body.is_empty() {
             return Err(ProtoError::InvalidE2eFields);
         }
@@ -50,7 +60,6 @@ impl E2eEnvelope {
         if total > usize::from(u16::MAX) {
             return Err(ProtoError::E2eTooLarge(self.body.len()));
         }
-        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&[version, self.kind as u8, self.ttl, 0]);
         out.extend_from_slice(self.src.as_bytes());
         out.extend_from_slice(self.dst.as_bytes());
@@ -59,10 +68,16 @@ impl E2eEnvelope {
             IpAddr::V6(address) => out.extend_from_slice(&address.octets()),
         }
         out.extend_from_slice(&self.body);
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+    pub fn decode_header(bytes: &[u8]) -> Result<E2eHeader, ProtoError> {
         let header_len = match bytes.first().copied() {
             Some(1) => E2E_HEADER_LEN_V1,
             Some(version) if version == E2E_VERSION => E2E_HEADER_LEN_V2,
@@ -90,13 +105,39 @@ impl E2eEnvelope {
             let octets: [u8; 16] = bytes[36..52].try_into().unwrap();
             IpAddr::V6(Ipv6Addr::from(octets))
         };
-        Ok(Self {
+        Ok(E2eHeader {
             kind,
             ttl,
             src: NodeId(src),
             dst: NodeId(dst),
             destination,
-            body: bytes[header_len..].to_vec(),
+            header_len,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let header = Self::decode_header(bytes)?;
+        Ok(Self {
+            kind: header.kind,
+            ttl: header.ttl,
+            src: header.src,
+            dst: header.dst,
+            destination: header.destination,
+            body: bytes[header.header_len..].to_vec(),
+        })
+    }
+
+    pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Self, ProtoError> {
+        let header = Self::decode_header(&bytes)?;
+        bytes.copy_within(header.header_len.., 0);
+        bytes.truncate(bytes.len() - header.header_len);
+        Ok(Self {
+            kind: header.kind,
+            ttl: header.ttl,
+            src: header.src,
+            dst: header.dst,
+            destination: header.destination,
+            body: bytes,
         })
     }
 }

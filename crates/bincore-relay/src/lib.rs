@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use bincore_crypto::{node_id_from_public, verify_signature, Identity};
 use bincore_proto::NodeId;
+use bytes::Bytes;
 use rustls::client::danger::ServerCertVerified;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer,
@@ -34,7 +35,8 @@ pub use ws::{
     WEBSOCKET_GUID, WEBSOCKET_MAX_MESSAGE_LEN,
 };
 pub use poll::{
-    decode_poll_tls_frames, encode_poll_tls_frames,
+    decode_poll_tls_frames, decode_poll_tls_frames_owned,
+    encode_poll_tls_frames,
     parse_poll_http_request, parse_poll_http_response,
     read_poll_http_request, read_poll_http_response,
     write_poll_http_request, write_poll_http_response,
@@ -131,61 +133,93 @@ pub enum TlsFrame {
     Challenge([u8; TLS_CHALLENGE_LEN]),
     Authenticate(TlsAuthentication),
     Ready,
-    Signal(Vec<u8>),
-    Relay(Vec<u8>),
+    Signal(Bytes),
+    Relay(Bytes),
     Ping([u8; 8]),
     Pong([u8; 8]),
 }
 
 impl TlsFrame {
-    pub fn encode(&self) -> Result<Vec<u8>, RelayError> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&TLS_RELAY_MAGIC);
-        out.push(TLS_RELAY_VERSION);
+    fn payload_len(&self) -> usize {
         match self {
+            Self::Challenge(_) => TLS_CHALLENGE_LEN,
+            Self::Authenticate(_) => 128,
+            Self::Ready => 0,
+            Self::Signal(payload) | Self::Relay(payload) => payload.len(),
+            Self::Ping(_) | Self::Pong(_) => 8,
+        }
+    }
+
+    fn encoded_parts(&self) -> ([&[u8]; 4], usize) {
+        let mut parts: [&[u8]; 4] = [&[], &[], &[], &[]];
+        let count = match self {
             Self::Challenge(challenge) => {
-                out.push(1);
-                out.extend_from_slice(&(challenge.len() as u32).to_be_bytes());
-                out.extend_from_slice(challenge);
+                parts[0] = challenge;
+                1
             }
             Self::Authenticate(auth) => {
-                out.push(2);
-                out.extend_from_slice(&128u32.to_be_bytes());
-                out.extend_from_slice(&auth.network_id);
-                out.extend_from_slice(auth.node_id.as_bytes());
-                out.extend_from_slice(&auth.ed25519_public);
-                out.extend_from_slice(&auth.signature);
+                parts[0] = &auth.network_id;
+                parts[1] = auth.node_id.as_bytes();
+                parts[2] = &auth.ed25519_public;
+                parts[3] = &auth.signature;
+                4
             }
-            Self::Ready => {
-                out.push(3);
-                out.extend_from_slice(&0u32.to_be_bytes());
-            }
+            Self::Ready => 0,
             Self::Signal(payload) | Self::Relay(payload) => {
-                let kind = match self {
-                    Self::Signal(_) => 0x10,
-                    Self::Relay(_) => 0x20,
-                    _ => unreachable!(),
-                };
-                ensure_frame_len(payload.len())?;
-                out.push(kind);
-                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                out.extend_from_slice(payload);
+                parts[0] = payload;
+                1
             }
-            Self::Ping(nonce) => {
-                out.push(0x30);
-                out.extend_from_slice(&8u32.to_be_bytes());
-                out.extend_from_slice(nonce);
+            Self::Ping(nonce) | Self::Pong(nonce) => {
+                parts[0] = nonce;
+                1
             }
-            Self::Pong(nonce) => {
-                out.push(0x31);
-                out.extend_from_slice(&8u32.to_be_bytes());
-                out.extend_from_slice(nonce);
-            }
+        };
+        (parts, count)
+    }
+
+    fn encode_header(
+        &self,
+    ) -> Result<[u8; TLS_FRAME_HEADER_LEN], RelayError> {
+        let len = self.payload_len();
+        if matches!(self, Self::Signal(_) | Self::Relay(_)) {
+            ensure_frame_len(len)?;
         }
+        let kind = match self {
+            Self::Challenge(_) => 1,
+            Self::Authenticate(_) => 2,
+            Self::Ready => 3,
+            Self::Signal(_) => 0x10,
+            Self::Relay(_) => 0x20,
+            Self::Ping(_) => 0x30,
+            Self::Pong(_) => 0x31,
+        };
+        let mut header = [0u8; TLS_FRAME_HEADER_LEN];
+        header[..4].copy_from_slice(&TLS_RELAY_MAGIC);
+        header[4] = TLS_RELAY_VERSION;
+        header[5] = kind;
+        header[6..].copy_from_slice(&(len as u32).to_be_bytes());
+        Ok(header)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), RelayError> {
+        out.extend_from_slice(&self.encode_header()?);
+        let (parts, count) = self.encoded_parts();
+        for part in &parts[..count] {
+            out.extend_from_slice(part);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, RelayError> {
+        let mut out =
+            Vec::with_capacity(TLS_FRAME_HEADER_LEN + self.payload_len());
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, RelayError> {
+    fn validate_bytes(
+        bytes: &[u8],
+    ) -> Result<(u8, usize), RelayError> {
         if bytes.len() < TLS_FRAME_HEADER_LEN {
             return Err(RelayError::Protocol("frame header too short"));
         }
@@ -201,34 +235,68 @@ impl TlsFrame {
         if bytes.len() != TLS_FRAME_HEADER_LEN + len {
             return Err(RelayError::Protocol("frame length mismatch"));
         }
+        Ok((kind, len))
+    }
+
+    pub fn decode_owned(bytes: Bytes) -> Result<Self, RelayError> {
+        let (kind, len) = Self::validate_bytes(&bytes)?;
+        let payload = bytes.slice(TLS_FRAME_HEADER_LEN..);
+        match kind {
+            1 if len == TLS_CHALLENGE_LEN => Ok(Self::Challenge(
+                payload.as_ref().try_into().unwrap(),
+            )),
+            2 if len == 128 => Ok(Self::Authenticate(
+                decode_authentication(&payload),
+            )),
+            3 if len == 0 => Ok(Self::Ready),
+            0x10 => Ok(Self::Signal(payload)),
+            0x20 => Ok(Self::Relay(payload)),
+            0x30 if len == 8 => Ok(Self::Ping(
+                payload.as_ref().try_into().unwrap(),
+            )),
+            0x31 if len == 8 => Ok(Self::Pong(
+                payload.as_ref().try_into().unwrap(),
+            )),
+            _ => Err(RelayError::Protocol(
+                "invalid frame kind or length",
+            )),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RelayError> {
+        let (kind, len) = Self::validate_bytes(bytes)?;
         let payload = &bytes[TLS_FRAME_HEADER_LEN..];
         match kind {
             1 if len == TLS_CHALLENGE_LEN => Ok(Self::Challenge(
                 payload.try_into().unwrap(),
             )),
-            2 if len == 128 => {
-                let mut network_id = [0u8; 16];
-                network_id.copy_from_slice(&payload[..16]);
-                let mut node_id = [0u8; 16];
-                node_id.copy_from_slice(&payload[16..32]);
-                let mut ed25519_public = [0u8; 32];
-                ed25519_public.copy_from_slice(&payload[32..64]);
-                let mut signature = [0u8; 64];
-                signature.copy_from_slice(&payload[64..128]);
-                Ok(Self::Authenticate(TlsAuthentication {
-                    network_id,
-                    node_id: NodeId(node_id),
-                    ed25519_public,
-                    signature,
-                }))
-            }
+            2 if len == 128 => Ok(Self::Authenticate(
+                decode_authentication(payload),
+            )),
             3 if len == 0 => Ok(Self::Ready),
-            0x10 => Ok(Self::Signal(payload.to_vec())),
-            0x20 => Ok(Self::Relay(payload.to_vec())),
+            0x10 => Ok(Self::Signal(Bytes::copy_from_slice(payload))),
+            0x20 => Ok(Self::Relay(Bytes::copy_from_slice(payload))),
             0x30 if len == 8 => Ok(Self::Ping(payload.try_into().unwrap())),
             0x31 if len == 8 => Ok(Self::Pong(payload.try_into().unwrap())),
             _ => Err(RelayError::Protocol("invalid frame kind or length")),
         }
+    }
+}
+
+fn decode_authentication(payload: &[u8]) -> TlsAuthentication {
+    let mut network_id = [0u8; 16];
+    network_id.copy_from_slice(&payload[..16]);
+    let mut node_id = [0u8; 16];
+    node_id.copy_from_slice(&payload[16..32]);
+    let mut ed25519_public = [0u8; 32];
+    ed25519_public.copy_from_slice(&payload[32..64]);
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(&payload[64..128]);
+    TlsAuthentication {
+        network_id,
+        node_id: NodeId(node_id),
+        ed25519_public,
+        signature,
     }
 }
 
@@ -259,8 +327,12 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &TlsFrame,
 ) -> Result<(), RelayError> {
-    let encoded = frame.encode()?;
-    writer.write_all(&encoded).await?;
+    let header = frame.encode_header()?;
+    let (parts, count) = frame.encoded_parts();
+    writer.write_all(&header).await?;
+    for part in &parts[..count] {
+        writer.write_all(part).await?;
+    }
     writer.flush().await?;
     Ok(())
 }
@@ -282,7 +354,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     encoded.extend_from_slice(&header);
     encoded.resize(TLS_FRAME_HEADER_LEN + len, 0);
     reader.read_exact(&mut encoded[TLS_FRAME_HEADER_LEN..]).await?;
-    TlsFrame::decode(&encoded)
+    TlsFrame::decode_owned(Bytes::from(encoded))
 }
 
 pub fn certificate_sha256(certificate_der: &[u8]) -> [u8; 32] {
@@ -550,8 +622,8 @@ mod tests {
         let frames = [
             TlsFrame::Challenge([7u8; 32]),
             TlsFrame::Ready,
-            TlsFrame::Signal(vec![1, 2, 3]),
-            TlsFrame::Relay(vec![9; 2048]),
+            TlsFrame::Signal(vec![1, 2, 3].into()),
+            TlsFrame::Relay(vec![9; 2048].into()),
             TlsFrame::Ping([4u8; 8]),
             TlsFrame::Pong([5u8; 8]),
         ];
@@ -559,7 +631,8 @@ mod tests {
             let encoded = frame.encode().unwrap();
             assert_eq!(TlsFrame::decode(&encoded).unwrap(), frame);
         }
-        let mut encoded = TlsFrame::Signal(vec![1]).encode().unwrap();
+        let mut encoded =
+            TlsFrame::Signal(vec![1].into()).encode().unwrap();
         encoded[5] = 0xff;
         assert!(TlsFrame::decode(&encoded).is_err());
     }

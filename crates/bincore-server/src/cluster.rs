@@ -9,8 +9,11 @@ use std::time::Instant as StdInstant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use bytes::Bytes;
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+#[cfg(test)]
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use bincore_consensus::{
     ConsensusConfig, FileRaftStorage, RaftAction, RaftMessage, RaftNode,
     RaftStorage, Role, ServerId as ConsensusServerId, MAX_RAFT_MEMBERS,
@@ -64,6 +67,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLUSTER_FRAME_LEN: usize = 4 * 1024 * 1024;
+const CLUSTER_FRAME_TAG_LEN: usize = 16;
 const MAX_CLUSTER_BATCH_RECORDS: usize = MAX_REPLICA_PAGE;
 const MAX_CLUSTER_PEERS: usize = 64;
 const MAX_CLUSTER_CONNECTIONS: usize = 64;
@@ -84,6 +88,7 @@ const CLUSTER_NODE_ID_DOMAIN: &[u8] =
 const CONSENSUS_TICK_INTERVAL: Duration = Duration::from_millis(20);
 const CONSENSUS_OUTBOUND_CAPACITY: usize = 256;
 const CONSENSUS_RECONNECT_INTERVAL: Duration = Duration::from_millis(100);
+const CONSENSUS_DIRECTORY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct ClusterConsensusSettings {
@@ -138,7 +143,7 @@ pub(crate) struct ClusterForwardPacket {
     pub target: Option<[u8; 16]>,
     pub exclude: Option<[u8; 16]>,
     pub network_id: [u8; 16],
-    pub envelope: Vec<u8>,
+    pub envelope: Bytes,
 }
 
 #[derive(Clone, Debug)]
@@ -158,7 +163,7 @@ enum ClusterRelayEvent {
 #[derive(Clone)]
 struct PendingRelay {
     network_id: [u8; 16],
-    envelope: Vec<u8>,
+    envelope: Bytes,
     target: Option<[u8; 16]>,
     current_id: u64,
     retries: u8,
@@ -195,7 +200,7 @@ impl ClusterRelayBus {
     pub(crate) fn forward(
         &self,
         network_id: [u8; 16],
-        envelope: Vec<u8>,
+        envelope: Bytes,
         target: Option<[u8; 16]>,
     ) -> bool {
         if !(16..=MAX_CLUSTER_RELAY_ENVELOPE).contains(&envelope.len()) {
@@ -513,7 +518,7 @@ pub(crate) enum ClusterCommand {
     },
     DeliverRelay {
         network_id: [u8; 16],
-        envelope: Vec<u8>,
+        envelope: Bytes,
         reply: oneshot::Sender<bool>,
     },
     ImportRevocations {
@@ -935,6 +940,7 @@ fn spawn_consensus_runtime(
         }
         update_consensus_view(&actor_view, &node, directory.len());
         let started = StdInstant::now();
+        let mut last_directory_sync = started;
         let mut ticker = tokio::time::interval(CONSENSUS_TICK_INTERVAL);
         ticker
             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -950,6 +956,12 @@ fn spawn_consensus_runtime(
                         &desired,
                         &actor_routes,
                     );
+                    if last_directory_sync.elapsed()
+                        >= CONSENSUS_DIRECTORY_SYNC_INTERVAL
+                    {
+                        broadcast_directory(&directory, &actor_routes);
+                        last_directory_sync = StdInstant::now();
+                    }
                     update_consensus_view(
                         &actor_view,
                         &node,
@@ -1250,7 +1262,7 @@ enum ClusterMessage {
         ttl: u8,
         target: Option<[u8; 16]>,
         network_id: [u8; 16],
-        envelope: Vec<u8>,
+        envelope: Bytes,
     },
     ForwardAck {
         origin: [u8; 16],
@@ -1282,25 +1294,31 @@ impl ClusterMessage {
         self.encode_with_version(CLUSTER_WIRE_VERSION)
     }
 
+    #[cfg(test)]
     fn encode_with_version(&self, version: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_with_version_into(version, &mut out);
+        out
+    }
+
+    fn encode_with_version_into(&self, version: u8, out: &mut Vec<u8>) {
         let version_two = version >= CLUSTER_WIRE_VERSION_V2;
         let version_three = version >= CLUSTER_WIRE_VERSION_V3;
         let version_four = version >= CLUSTER_WIRE_VERSION_V4;
-        let mut out = Vec::new();
         match self {
             Self::PullPage { after, limit } => {
                 out.push(1);
-                encode_cursor(&mut out, *after);
+                encode_cursor(out, *after);
                 out.extend_from_slice(&limit.to_be_bytes());
             }
             Self::PullPageResponse { records, next } => {
                 out.push(2);
-                encode_records(&mut out, records, version_two);
-                encode_cursor(&mut out, *next);
+                encode_records(out, records, version_two);
+                encode_cursor(out, *next);
             }
             Self::PushBatch { records } => {
                 out.push(3);
-                encode_records(&mut out, records, version_two);
+                encode_records(out, records, version_two);
             }
             Self::PushAck { accepted } => {
                 out.push(4);
@@ -1319,11 +1337,11 @@ impl ClusterMessage {
                 out.extend_from_slice(&id.to_be_bytes());
                 out.push(*ttl);
                 if version_two {
-                    encode_optional_server_id(&mut out, *target);
+                    encode_optional_server_id(out, *target);
                 }
                 out.extend_from_slice(network_id);
                 out.extend_from_slice(&(envelope.len() as u32).to_be_bytes());
-                out.extend_from_slice(envelope);
+                out.extend_from_slice(envelope.as_ref());
             }
             Self::ForwardAck {
                 origin,
@@ -1339,12 +1357,12 @@ impl ClusterMessage {
             Self::RevocationSnapshot { lists } => {
                 debug_assert!(version_three);
                 out.push(8);
-                encode_revocation_lists(&mut out, lists);
+                encode_revocation_lists(out, lists);
             }
             Self::PushRevocations { lists } => {
                 debug_assert!(version_three);
                 out.push(9);
-                encode_revocation_lists(&mut out, lists);
+                encode_revocation_lists(out, lists);
             }
             Self::RevocationAck { applied } => {
                 debug_assert!(version_three);
@@ -1366,10 +1384,9 @@ impl ClusterMessage {
                 debug_assert!(version_four);
                 out.push(12);
                 out.extend_from_slice(server_id);
-                encode_socket_addr(&mut out, *advertise);
+                encode_socket_addr(out, *advertise);
             }
         }
-        out
     }
 
     #[cfg(test)]
@@ -1426,7 +1443,7 @@ impl ClusterMessage {
                         "cluster relay envelope is too large",
                     ));
                 }
-                let envelope = input.take(length)?.to_vec();
+                let envelope = Bytes::copy_from_slice(input.take(length)?);
                 Self::ForwardRelay {
                     origin,
                     id,
@@ -1534,6 +1551,8 @@ struct ClusterSession<S> {
     receive_counter: u64,
     peer_server_id: Option<[u8; 16]>,
     wire_version: u8,
+    send_buffer: Vec<u8>,
+    receive_buffer: Vec<u8>,
 }
 
 impl<S> ClusterSession<S>
@@ -1544,71 +1563,22 @@ where
         &mut self,
         message: &ClusterMessage,
     ) -> Result<(), ClusterError> {
-        if self.wire_version < CLUSTER_WIRE_VERSION_V2
-            && matches!(
-                message,
-                ClusterMessage::ForwardRelay { .. }
-                    | ClusterMessage::ForwardAck { .. }
-            )
-        {
-            return Err(ClusterError::Protocol(
-                "cluster relay forwarding requires wire version 2",
-            ));
-        }
-        if self.wire_version < CLUSTER_WIRE_VERSION_V3
-            && matches!(
-                message,
-                ClusterMessage::PullRevocations
-                    | ClusterMessage::RevocationSnapshot { .. }
-                    | ClusterMessage::PushRevocations { .. }
-                    | ClusterMessage::RevocationAck { .. }
-            )
-        {
-            return Err(ClusterError::Protocol(
-                "cluster revocation sync requires wire version 3",
-            ));
-        }
-        if self.wire_version < CLUSTER_WIRE_VERSION_V4
-            && matches!(
-                message,
-                ClusterMessage::Consensus { .. }
-                    | ClusterMessage::MemberAnnounce { .. }
-            )
-        {
-            return Err(ClusterError::Protocol(
-                "cluster consensus requires wire version 4",
-            ));
-        }
-        let plaintext = message.encode_with_version(self.wire_version);
+        validate_cluster_message_version(self.wire_version, message)?;
         let nonce = counter_nonce(self.send_counter)?;
-        let ciphertext = self
-            .send_cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plaintext,
-                    aad: frame_aad(self.wire_version),
-                },
-            )
-            .map_err(|_| {
-                ClusterError::Protocol("cluster encryption failed")
-            })?;
-        if ciphertext.len() > MAX_CLUSTER_FRAME_LEN + 16 {
-            return Err(ClusterError::FrameTooLarge);
-        }
+        encode_cluster_frame(
+            &self.send_cipher,
+            &nonce,
+            self.wire_version,
+            message,
+            &mut self.send_buffer,
+        )?;
         self.send_counter = self
             .send_counter
             .checked_add(1)
             .ok_or(ClusterError::Protocol(
                 "cluster send counter overflow",
             ))?;
-        let mut header = Vec::with_capacity(8);
-        header.extend_from_slice(&CLUSTER_FRAME_MAGIC);
-        header.extend_from_slice(
-            &(ciphertext.len() as u32).to_be_bytes(),
-        );
-        self.stream.write_all(&header).await?;
-        self.stream.write_all(&ciphertext).await?;
+        self.stream.write_all(&self.send_buffer).await?;
         self.stream.flush().await?;
         Ok(())
     }
@@ -1633,8 +1603,10 @@ where
                 )
             });
         }
-        let mut ciphertext = vec![0u8; length];
-        self.stream.read_exact(&mut ciphertext).await?;
+        self.receive_buffer.resize(length, 0);
+        self.stream
+            .read_exact(&mut self.receive_buffer)
+            .await?;
         let nonce = counter_nonce(self.receive_counter)?;
         self.receive_counter = self
             .receive_counter
@@ -1642,19 +1614,12 @@ where
             .ok_or(ClusterError::Protocol(
                 "cluster receive counter overflow",
             ))?;
-        let plaintext = self
-            .receive_cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &ciphertext,
-                    aad: frame_aad(self.wire_version),
-                },
-            )
-            .map_err(|_| ClusterError::Authentication)?;
-        ClusterMessage::decode_with_version(
-            &plaintext,
+        decrypt_cluster_frame(
+            &self.receive_cipher,
+            &nonce,
             self.wire_version,
+            &mut self.receive_buffer,
+            length,
         )
     }
 }
@@ -1664,6 +1629,7 @@ struct ClusterSessionWriter {
     send_cipher: ChaCha20Poly1305,
     send_counter: u64,
     wire_version: u8,
+    send_buffer: Vec<u8>,
 }
 
 struct ClusterSessionReader {
@@ -1671,6 +1637,7 @@ struct ClusterSessionReader {
     receive_cipher: ChaCha20Poly1305,
     receive_counter: u64,
     wire_version: u8,
+    receive_buffer: Vec<u8>,
 }
 
 impl ClusterSession<TcpStream> {
@@ -1682,12 +1649,14 @@ impl ClusterSession<TcpStream> {
                 send_cipher: self.send_cipher,
                 send_counter: self.send_counter,
                 wire_version: self.wire_version,
+                send_buffer: self.send_buffer,
             },
             ClusterSessionReader {
                 stream: reader,
                 receive_cipher: self.receive_cipher,
                 receive_counter: self.receive_counter,
                 wire_version: self.wire_version,
+                receive_buffer: self.receive_buffer,
             },
         )
     }
@@ -1698,72 +1667,22 @@ impl ClusterSessionWriter {
         &mut self,
         message: &ClusterMessage,
     ) -> Result<(), ClusterError> {
-        if self.wire_version < CLUSTER_WIRE_VERSION_V2
-            && matches!(
-                message,
-                ClusterMessage::ForwardRelay { .. }
-                    | ClusterMessage::ForwardAck { .. }
-            )
-        {
-            return Err(ClusterError::Protocol(
-                "cluster relay forwarding requires wire version 2",
-            ));
-        }
-        if self.wire_version < CLUSTER_WIRE_VERSION_V3
-            && matches!(
-                message,
-                ClusterMessage::PullRevocations
-                    | ClusterMessage::RevocationSnapshot { .. }
-                    | ClusterMessage::PushRevocations { .. }
-                    | ClusterMessage::RevocationAck { .. }
-            )
-        {
-            return Err(ClusterError::Protocol(
-                "cluster revocation sync requires wire version 3",
-            ));
-        }
-        if self.wire_version < CLUSTER_WIRE_VERSION_V4
-            && matches!(
-                message,
-                ClusterMessage::Consensus { .. }
-                    | ClusterMessage::MemberAnnounce { .. }
-            )
-        {
-            return Err(ClusterError::Protocol(
-                "cluster consensus requires wire version 4",
-            ));
-        }
-        let plaintext =
-            message.encode_with_version(self.wire_version);
+        validate_cluster_message_version(self.wire_version, message)?;
         let nonce = counter_nonce(self.send_counter)?;
-        let ciphertext = self
-            .send_cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plaintext,
-                    aad: frame_aad(self.wire_version),
-                },
-            )
-            .map_err(|_| {
-                ClusterError::Protocol("cluster encryption failed")
-            })?;
-        if ciphertext.len() > MAX_CLUSTER_FRAME_LEN + 16 {
-            return Err(ClusterError::FrameTooLarge);
-        }
+        encode_cluster_frame(
+            &self.send_cipher,
+            &nonce,
+            self.wire_version,
+            message,
+            &mut self.send_buffer,
+        )?;
         self.send_counter = self
             .send_counter
             .checked_add(1)
             .ok_or(ClusterError::Protocol(
                 "cluster send counter overflow",
             ))?;
-        let mut header = Vec::with_capacity(8);
-        header.extend_from_slice(&CLUSTER_FRAME_MAGIC);
-        header.extend_from_slice(
-            &(ciphertext.len() as u32).to_be_bytes(),
-        );
-        self.stream.write_all(&header).await?;
-        self.stream.write_all(&ciphertext).await?;
+        self.stream.write_all(&self.send_buffer).await?;
         self.stream.flush().await?;
         Ok(())
     }
@@ -1790,8 +1709,10 @@ impl ClusterSessionReader {
                 )
             });
         }
-        let mut ciphertext = vec![0u8; length];
-        self.stream.read_exact(&mut ciphertext).await?;
+        self.receive_buffer.resize(length, 0);
+        self.stream
+            .read_exact(&mut self.receive_buffer)
+            .await?;
         let nonce = counter_nonce(self.receive_counter)?;
         self.receive_counter = self
             .receive_counter
@@ -1799,19 +1720,12 @@ impl ClusterSessionReader {
             .ok_or(ClusterError::Protocol(
                 "cluster receive counter overflow",
             ))?;
-        let plaintext = self
-            .receive_cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &ciphertext,
-                    aad: frame_aad(self.wire_version),
-                },
-            )
-            .map_err(|_| ClusterError::Authentication)?;
-        ClusterMessage::decode_with_version(
-            &plaintext,
+        decrypt_cluster_frame(
+            &self.receive_cipher,
+            &nonce,
             self.wire_version,
+            &mut self.receive_buffer,
+            length,
         )
     }
 }
@@ -2168,6 +2082,8 @@ fn build_session_v1<S>(
         receive_counter: 0,
         peer_server_id: None,
         wire_version: CLUSTER_WIRE_VERSION_V1,
+        send_buffer: Vec::new(),
+        receive_buffer: Vec::new(),
     }
 }
 
@@ -2221,7 +2137,110 @@ fn build_session_v2<S>(
             *client_id
         }),
         wire_version,
+        send_buffer: Vec::new(),
+        receive_buffer: Vec::new(),
     }
+}
+
+fn validate_cluster_message_version(
+    wire_version: u8,
+    message: &ClusterMessage,
+) -> Result<(), ClusterError> {
+    if wire_version < CLUSTER_WIRE_VERSION_V2
+        && matches!(
+            message,
+            ClusterMessage::ForwardRelay { .. }
+                | ClusterMessage::ForwardAck { .. }
+        )
+    {
+        return Err(ClusterError::Protocol(
+            "cluster relay forwarding requires wire version 2",
+        ));
+    }
+    if wire_version < CLUSTER_WIRE_VERSION_V3
+        && matches!(
+            message,
+            ClusterMessage::PullRevocations
+                | ClusterMessage::RevocationSnapshot { .. }
+                | ClusterMessage::PushRevocations { .. }
+                | ClusterMessage::RevocationAck { .. }
+        )
+    {
+        return Err(ClusterError::Protocol(
+            "cluster revocation sync requires wire version 3",
+        ));
+    }
+    if wire_version < CLUSTER_WIRE_VERSION_V4
+        && matches!(
+            message,
+            ClusterMessage::Consensus { .. }
+                | ClusterMessage::MemberAnnounce { .. }
+        )
+    {
+        return Err(ClusterError::Protocol(
+            "cluster consensus requires wire version 4",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_cluster_frame(
+    cipher: &ChaCha20Poly1305,
+    nonce: &[u8; 12],
+    wire_version: u8,
+    message: &ClusterMessage,
+    out: &mut Vec<u8>,
+) -> Result<(), ClusterError> {
+    out.clear();
+    out.extend_from_slice(&[0u8; 8]);
+    message.encode_with_version_into(wire_version, out);
+    let plaintext_len = out.len() - 8;
+    if plaintext_len > MAX_CLUSTER_FRAME_LEN {
+        return Err(ClusterError::FrameTooLarge);
+    }
+    let tag = cipher
+        .encrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            frame_aad(wire_version),
+            &mut out[8..],
+        )
+        .map_err(|_| {
+            ClusterError::Protocol("cluster encryption failed")
+        })?;
+    out.extend_from_slice(tag.as_slice());
+    let ciphertext_len = plaintext_len + CLUSTER_FRAME_TAG_LEN;
+    out[..4].copy_from_slice(&CLUSTER_FRAME_MAGIC);
+    out[4..8].copy_from_slice(
+        &(ciphertext_len as u32).to_be_bytes(),
+    );
+    Ok(())
+}
+
+fn decrypt_cluster_frame(
+    cipher: &ChaCha20Poly1305,
+    nonce: &[u8; 12],
+    wire_version: u8,
+    buffer: &mut Vec<u8>,
+    length: usize,
+) -> Result<ClusterMessage, ClusterError> {
+    let ciphertext_len = length
+        .checked_sub(CLUSTER_FRAME_TAG_LEN)
+        .ok_or(ClusterError::Protocol(
+            "cluster frame length is invalid",
+        ))?;
+    let (ciphertext, tag) = buffer[..length].split_at_mut(ciphertext_len);
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            frame_aad(wire_version),
+            ciphertext,
+            Tag::from_slice(tag),
+        )
+        .map_err(|_| ClusterError::Authentication)?;
+    ClusterMessage::decode_with_version(
+        &ciphertext[..ciphertext_len],
+        wire_version,
+    )
 }
 
 fn frame_aad(wire_version: u8) -> &'static [u8] {
@@ -2942,7 +2961,7 @@ async fn relay_worker(
 async fn request_deliver_relay(
     commands: &mpsc::Sender<ClusterCommand>,
     network_id: [u8; 16],
-    envelope: Vec<u8>,
+    envelope: Bytes,
 ) -> Result<bool, ClusterError> {
     let (reply, response) = oneshot::channel();
     commands
@@ -3457,7 +3476,7 @@ mod tests {
                 ttl: 2,
                 target: Some([8u8; 16]),
                 network_id: [9u8; 16],
-                envelope: vec![0x5au8; 32],
+                envelope: Bytes::from(vec![0x5au8; 32]),
             },
             ClusterMessage::PullRevocations,
             ClusterMessage::RevocationSnapshot {
@@ -3593,7 +3612,7 @@ mod tests {
             ttl: 2,
             target: Some([8u8; 16]),
             network_id: [9u8; 16],
-            envelope: vec![0x5au8; 32],
+            envelope: Bytes::from(vec![0x5au8; 32]),
         };
         assert_eq!(
             ClusterMessage::decode_with_version(
@@ -3965,7 +3984,11 @@ mod tests {
     fn pending_relay_retries_then_times_out_and_ack_removes_job() {
         let bus = ClusterRelayBus::new(3, [41u8; 16]);
         let mut receiver = bus.subscribe();
-        assert!(bus.forward([9u8; 16], vec![7u8; 32], None));
+        assert!(bus.forward(
+            [9u8; 16],
+            Bytes::from(vec![7u8; 32]),
+            None,
+        ));
         let initial = match receiver.try_recv().unwrap() {
             ClusterRelayEvent::Packet(packet) => packet,
             ClusterRelayEvent::Ack(_) => panic!("expected relay packet"),
@@ -3978,6 +4001,10 @@ mod tests {
             ClusterRelayEvent::Packet(packet) => packet,
             ClusterRelayEvent::Ack(_) => panic!("expected retry packet"),
         };
+        assert_eq!(
+            initial.envelope.as_ptr(),
+            retried.envelope.as_ptr()
+        );
         assert_eq!(retried.origin, bus.server_id());
         assert_ne!(retried.id, initial.id);
         bus.drive_pending_relays_at(
@@ -3996,7 +4023,11 @@ mod tests {
             1
         );
 
-        assert!(bus.forward([9u8; 16], vec![8u8; 32], None));
+        assert!(bus.forward(
+            [9u8; 16],
+            Bytes::from(vec![8u8; 32]),
+            None,
+        ));
         let packet = match receiver.try_recv().unwrap() {
             ClusterRelayEvent::Packet(packet) => packet,
             ClusterRelayEvent::Ack(_) => panic!("expected relay packet"),

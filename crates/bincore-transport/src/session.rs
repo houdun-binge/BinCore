@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bincore_crypto::{
@@ -7,8 +8,9 @@ use bincore_crypto::{
     SessionKeys,
 };
 use bincore_proto::{
-    build_prologue, msg_type, negotiate, Capabilities, Frame, Hello, Negotiated, VersionRange,
-    CURRENT_VERSION, HELLO_LEN, MIN_SUPPORTED_VERSION,
+    build_prologue, msg_type, negotiate, BufferPool, Capabilities, Frame,
+    Hello, Negotiated, VersionRange, CURRENT_VERSION, HELLO_LEN,
+    MIN_SUPPORTED_VERSION,
 };
 use rand::RngCore;
 use tokio::net::UdpSocket;
@@ -20,6 +22,7 @@ pub const HANDSHAKE_MAGIC: [u8; 4] = *b"BCSH";
 pub const DATA_MAGIC: [u8; 4] = *b"BCDA";
 const MAX_DATAGRAM: usize = 65_535;
 const PING_LEN: usize = 8;
+const PLAINTEXT_BUFFER_POOL: usize = 64;
 
 /// 握手参数与超时设置。
 #[derive(Clone)]
@@ -105,6 +108,8 @@ pub struct Session {
     local_hello: Hello,
     remote_hello: Hello,
     network_key_index: u8,
+    recv_buffer: Vec<u8>,
+    plaintext_pool: Arc<BufferPool>,
 }
 
 impl Session {
@@ -139,20 +144,27 @@ impl Session {
 
     /// 明文帧 -> `BCDA || sealed_frame`。
     pub fn seal_frame(&mut self, frame: &Frame) -> Result<Vec<u8>, TransportError> {
-        let plaintext = frame.encode()?;
-        let sealed = self.channel.seal(&plaintext)?;
-        let mut datagram = Vec::with_capacity(4 + sealed.len());
-        datagram.extend_from_slice(&DATA_MAGIC);
-        datagram.extend_from_slice(&sealed);
-        Ok(datagram)
+        let header = frame.encode_header()?;
+        Ok(self.channel.seal_prefixed_parts(
+            &DATA_MAGIC,
+            &[&header, frame.payload.as_ref()],
+        )?)
     }
 
     /// `BCDA || sealed_frame` -> 明文帧。
     pub fn open_frame(&mut self, datagram: &[u8]) -> Result<Frame, TransportError> {
         let sealed = strip_magic(datagram, DATA_MAGIC)
             .ok_or(TransportError::UnexpectedDatagram("data"))?;
-        let plaintext = self.channel.open(sealed)?;
-        Ok(Frame::decode(&plaintext)?)
+        let mut plaintext = self.plaintext_pool.take();
+        if let Err(error) =
+            self.channel.open_into(sealed, &mut plaintext)
+        {
+            self.plaintext_pool.recycle(plaintext);
+            return Err(error.into());
+        }
+        Ok(Frame::decode_bytes(
+            self.plaintext_pool.freeze(plaintext),
+        )?)
     }
 
     pub async fn send(
@@ -167,9 +179,18 @@ impl Session {
 
     /// 读取下一个可解密且属于本会话的数据帧；无关/重放/损坏包被忽略。
     pub async fn recv(&mut self, socket: &UdpSocket) -> Result<Frame, TransportError> {
-        let mut buf = vec![0u8; MAX_DATAGRAM];
+        let mut buf = std::mem::take(&mut self.recv_buffer);
+        if buf.len() < MAX_DATAGRAM {
+            buf.resize(MAX_DATAGRAM, 0);
+        }
         loop {
-            let (n, from) = socket.recv_from(&mut buf).await?;
+            let (n, from) = match socket.recv_from(&mut buf).await {
+                Ok(received) => received,
+                Err(error) => {
+                    self.recv_buffer = buf;
+                    return Err(error.into());
+                }
+            };
             if from != self.peer_addr {
                 continue;
             }
@@ -177,11 +198,17 @@ impl Session {
                 continue;
             }
             match self.open_frame(&buf[..n]) {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => {
+                    self.recv_buffer = buf;
+                    return Ok(frame);
+                }
                 Err(TransportError::Crypto(
                     CryptoError::Aead | CryptoError::Replay | CryptoError::WrongSession,
                 )) => continue,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.recv_buffer = buf;
+                    return Err(err);
+                }
             }
         }
     }
@@ -212,13 +239,10 @@ pub(crate) fn strip_magic<'a>(data: &'a [u8], magic: [u8; 4]) -> Option<&'a [u8]
 async fn recv_until(
     socket: &UdpSocket,
     deadline: Instant,
-) -> Option<std::io::Result<(Vec<u8>, SocketAddr)>> {
-    let mut buf = vec![0u8; MAX_DATAGRAM];
-    match timeout_at(deadline, socket.recv_from(&mut buf)).await {
-        Ok(Ok((n, from))) => {
-            buf.truncate(n);
-            Some(Ok((buf, from)))
-        }
+    buffer: &mut [u8],
+) -> Option<std::io::Result<(usize, SocketAddr)>> {
+    match timeout_at(deadline, socket.recv_from(buffer)).await {
+        Ok(Ok((n, from))) => Some(Ok((n, from))),
         Ok(Err(err)) => Some(Err(err)),
         Err(_) => None,
     }
@@ -228,8 +252,11 @@ pub(crate) fn seal_control_frame(
     channel: &mut SecureChannel,
     frame: &Frame,
 ) -> Result<Vec<u8>, TransportError> {
-    let sealed = channel.seal(&frame.encode()?)?;
-    Ok(with_magic(DATA_MAGIC, &sealed))
+    let header = frame.encode_header()?;
+    Ok(channel.seal_prefixed_parts(
+        &DATA_MAGIC,
+        &[&header, frame.payload.as_ref()],
+    )?)
 }
 
 /// 发起方：Hello 交换 -> Noise XX -> 身份校验 -> 加密 PING/PONG 确认。
@@ -248,6 +275,8 @@ pub async fn connect(
         nonce_a,
     );
     let hello_a_bytes = local_hello.encode();
+    let mut recv_buf = vec![0u8; MAX_DATAGRAM];
+    let plaintext_pool = BufferPool::new(PLAINTEXT_BUFFER_POOL);
 
     // 阶段 1：发送 Hello_A，等待 echo 匹配的 Hello_B。
     let hello_b = loop {
@@ -258,14 +287,16 @@ pub async fn connect(
         let attempt_until = (Instant::now() + config.retransmit).min(deadline);
         let mut received = None;
         while Instant::now() < attempt_until {
-            let Some(result) = recv_until(socket, attempt_until).await else {
+            let Some(result) =
+                recv_until(socket, attempt_until, &mut recv_buf).await
+            else {
                 break;
             };
-            let (data, from) = result?;
+            let (n, from) = result?;
             if from != peer_addr {
                 continue;
             }
-            if let Ok(hello) = Hello::decode(&data) {
+            if let Ok(hello) = Hello::decode(&recv_buf[..n]) {
                 if hello.echo == nonce_a && hello.nonce != nonce_a {
                     received = Some(hello);
                     break;
@@ -291,14 +322,18 @@ pub async fn connect(
         let attempt_until = (Instant::now() + config.retransmit).min(deadline);
         let mut found = None;
         while Instant::now() < attempt_until {
-            let Some(result) = recv_until(socket, attempt_until).await else {
+            let Some(result) =
+                recv_until(socket, attempt_until, &mut recv_buf).await
+            else {
                 break;
             };
-            let (data, from) = result?;
+            let (n, from) = result?;
             if from != peer_addr {
                 continue;
             }
-            if let Some(payload) = strip_magic(&data, HANDSHAKE_MAGIC) {
+            if let Some(payload) =
+                strip_magic(&recv_buf[..n], HANDSHAKE_MAGIC)
+            {
                 found = Some(payload.to_vec());
                 break;
             }
@@ -329,23 +364,33 @@ pub async fn connect(
         }
         let attempt_until = (Instant::now() + config.retransmit).min(deadline);
         while Instant::now() < attempt_until {
-            let Some(result) = recv_until(socket, attempt_until).await else {
+            let Some(result) =
+                recv_until(socket, attempt_until, &mut recv_buf).await
+            else {
                 break;
             };
-            let (data, from) = result?;
+            let (n, from) = result?;
             if from != peer_addr {
                 continue;
             }
-            let Some(sealed) = strip_magic(&data, DATA_MAGIC) else {
+            let Some(sealed) =
+                strip_magic(&recv_buf[..n], DATA_MAGIC)
+            else {
                 continue;
             };
+            let mut plaintext = plaintext_pool.take();
             let mut matched = None;
             for (index, channel) in channels.iter_mut().enumerate() {
-                match channel.open(sealed) {
-                    Ok(plaintext) => {
-                        let frame = Frame::decode(&plaintext)?;
+                match channel.open_into(sealed, &mut plaintext) {
+                    Ok(()) => {
+                        let frame = Frame::decode_bytes(
+                            plaintext_pool.freeze(std::mem::take(
+                                &mut plaintext,
+                            )),
+                        )?;
                         if frame.msg_type == msg_type::PONG
-                            && frame.payload == ping_nonce
+                            && frame.payload.as_ref()
+                                == ping_nonce.as_slice()
                         {
                             matched = Some(index);
                         }
@@ -359,6 +404,7 @@ pub async fn connect(
                     Err(err) => return Err(err.into()),
                 }
             }
+            plaintext_pool.recycle(plaintext);
             if let Some(index) = matched {
                 let channel = channels.remove(index);
                 return Ok(Session {
@@ -369,6 +415,8 @@ pub async fn connect(
                     local_hello,
                     remote_hello: hello_b,
                     network_key_index: index as u8,
+                    recv_buffer: recv_buf,
+                    plaintext_pool,
                 });
             }
         }
@@ -382,6 +430,7 @@ pub async fn accept(
     config: HandshakeConfig,
 ) -> Result<Session, TransportError> {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let plaintext_pool = BufferPool::new(PLAINTEXT_BUFFER_POOL);
     let (hello_a_bytes, peer_addr) = loop {
         let (n, from) = socket.recv_from(&mut buf).await?;
         if n == HELLO_LEN {
@@ -412,19 +461,22 @@ pub async fn accept(
             return Err(TransportError::Timeout("noise msg1"));
         }
         let attempt_until = (Instant::now() + config.retransmit).min(deadline);
-        let Some(result) = recv_until(socket, attempt_until).await else {
+        let Some(result) =
+            recv_until(socket, attempt_until, &mut buf).await
+        else {
             socket.send_to(&hello_b_bytes, peer_addr).await?;
             continue;
         };
-        let (data, from) = result?;
+        let (n, from) = result?;
         if from != peer_addr {
             continue;
         }
-        if data == hello_a_bytes {
+        let data = &buf[..n];
+        if data == hello_a_bytes.as_slice() {
             socket.send_to(&hello_b_bytes, peer_addr).await?;
             continue;
         }
-        if let Some(payload) = strip_magic(&data, HANDSHAKE_MAGIC) {
+        if let Some(payload) = strip_magic(data, HANDSHAKE_MAGIC) {
             break payload.to_vec();
         }
     };
@@ -439,19 +491,22 @@ pub async fn accept(
             return Err(TransportError::Timeout("noise msg3"));
         }
         let attempt_until = (Instant::now() + config.retransmit).min(deadline);
-        let Some(result) = recv_until(socket, attempt_until).await else {
+        let Some(result) =
+            recv_until(socket, attempt_until, &mut buf).await
+        else {
             socket.send_to(&msg2_env, peer_addr).await?;
             continue;
         };
-        let (data, from) = result?;
+        let (n, from) = result?;
         if from != peer_addr {
             continue;
         }
-        if data == hello_a_bytes {
+        let data = &buf[..n];
+        if data == hello_a_bytes.as_slice() {
             socket.send_to(&hello_b_bytes, peer_addr).await?;
             continue;
         }
-        if let Some(payload) = strip_magic(&data, HANDSHAKE_MAGIC) {
+        if let Some(payload) = strip_magic(data, HANDSHAKE_MAGIC) {
             if payload == msg1.as_slice() {
                 socket.send_to(&msg2_env, peer_addr).await?;
                 continue;
@@ -471,21 +526,28 @@ pub async fn accept(
             return Err(TransportError::Timeout("session confirm wait ping"));
         }
         let attempt_until = (Instant::now() + config.retransmit).min(deadline);
-        let Some(result) = recv_until(socket, attempt_until).await else {
+        let Some(result) =
+            recv_until(socket, attempt_until, &mut buf).await
+        else {
             continue;
         };
-        let (data, from) = result?;
+        let (n, from) = result?;
         if from != peer_addr {
             continue;
         }
-        let Some(sealed) = strip_magic(&data, DATA_MAGIC) else {
+        let Some(sealed) = strip_magic(&buf[..n], DATA_MAGIC) else {
             continue;
         };
+        let mut plaintext = plaintext_pool.take();
         let mut matched = None;
         for (index, channel) in channels.iter_mut().enumerate() {
-            match channel.open(sealed) {
-                Ok(plaintext) => {
-                    let frame = Frame::decode(&plaintext)?;
+            match channel.open_into(sealed, &mut plaintext) {
+                Ok(()) => {
+                    let frame = Frame::decode_bytes(
+                        plaintext_pool.freeze(std::mem::take(
+                            &mut plaintext,
+                        )),
+                    )?;
                     if frame.msg_type == msg_type::PING
                         && frame.payload.len() == PING_LEN
                     {
@@ -501,6 +563,7 @@ pub async fn accept(
                 Err(err) => return Err(err.into()),
             }
         }
+        plaintext_pool.recycle(plaintext);
         if let Some((index, payload)) = matched {
             let mut channel = channels.remove(index);
             let pong = Frame::new(msg_type::PONG, payload);
@@ -514,6 +577,8 @@ pub async fn accept(
                 local_hello,
                 remote_hello: hello_a,
                 network_key_index: index as u8,
+                recv_buffer: buf,
+                plaintext_pool,
             });
         }
     }

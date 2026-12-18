@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use bincore_acl::{AclAction, Direction, PacketInfo};
 use bincore_crypto::{
     PeerIdentity, SecureChannel, SignedRevocationList,
@@ -14,8 +16,9 @@ use bincore_l2::{
 };
 use bincore_path::{PathConfig, PathId, PathKind, PathManager, PathSample};
 use bincore_proto::{
-    msg_type, Capabilities, E2eEnvelope, E2eKind, Frame, Hello,
-    Negotiated, NodeId, HELLO_MAGIC, MAX_FRAME_PAYLOAD,
+    msg_type, BufferPool, Capabilities, E2eEnvelope, E2eHeader, E2eKind,
+    Frame, Hello, Negotiated, NodeId, FRAME_HEADER_LEN, HELLO_MAGIC,
+    MAX_FRAME_PAYLOAD,
 };
 use bincore_punch::{punch_ack, Candidate, CandidateKind, PROBE_MAGIC};
 use bincore_route::{
@@ -57,6 +60,7 @@ const E2E_QUEUE_BYTES: usize = 64 * 1024;
 const E2E_QUEUE_TTL: Duration = Duration::from_secs(10);
 const E2E_INITIAL_TTL: u8 = 64;
 const MAX_PENDING_LINK_HANDSHAKES: usize = 256;
+const RECV_BUFFER_POOL: usize = 128;
 const MAX_PENDING_E2E_HANDSHAKES: usize = 128;
 const REKEY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const RELAY_SHAPER_QUEUE_PACKETS: usize = 512;
@@ -422,6 +426,7 @@ pub struct NodeState {
     network_id: [u8; 16],
     started: Instant,
     sessions: HashMap<NodeId, PeerSession>,
+    recv_pool: Arc<BufferPool>,
     session_by_id: HashMap<[u8; 8], NodeId>,
     endpoint_to_node: HashMap<LinkEndpoint, NodeId>,
     pending_out: HashMap<LinkEndpoint, Initiator>,
@@ -443,6 +448,7 @@ pub struct NodeState {
     e2e_queue: HashMap<NodeId, E2eQueue>,
     e2e_forwarded: u64,
     e2e_dropped: u64,
+    e2e_recv_buffer: Vec<u8>,
     traffic: TrafficSnapshot,
     relay_tx_shaper: ShaperQueue<PendingRelayTx>,
     relay_rx_shaper: ShaperQueue<PendingRelayRx>,
@@ -548,11 +554,11 @@ fn nat_actions(sends: Vec<NatSend>) -> Vec<Action> {
         .collect()
 }
 
-fn is_overlay_data_frame(frame: &Frame) -> bool {
-    match frame.msg_type {
+fn is_overlay_data_frame(msg_type: u8, payload: &[u8]) -> bool {
+    match msg_type {
         msg_type::DATA | msg_type::FLOOD | msg_type::ETH_FRAME => true,
-        msg_type::E2E => E2eEnvelope::decode(&frame.payload)
-            .is_ok_and(|envelope| envelope.kind == E2eKind::Data),
+        msg_type::E2E => E2eEnvelope::decode_header(payload)
+            .is_ok_and(|header| header.kind == E2eKind::Data),
         _ => false,
     }
 }
@@ -819,7 +825,7 @@ fn decode_peer_quic_exchange(
     (offset == payload.len()).then_some((records, bytes))
 }
 
-fn e2e_flow_hash(envelope: &E2eEnvelope) -> u64 {
+fn e2e_flow_hash(envelope: &E2eHeader) -> u64 {
     let mut hasher = DefaultHasher::new();
     envelope.src.hash(&mut hasher);
     envelope.dst.hash(&mut hasher);
@@ -895,6 +901,7 @@ impl NodeState {
             network_id,
             started: now,
             sessions: HashMap::new(),
+            recv_pool: BufferPool::new(RECV_BUFFER_POOL),
             session_by_id: HashMap::new(),
             endpoint_to_node: HashMap::new(),
             pending_out: HashMap::new(),
@@ -916,6 +923,7 @@ impl NodeState {
             e2e_queue: HashMap::new(),
             e2e_forwarded: 0,
             e2e_dropped: 0,
+            e2e_recv_buffer: Vec::new(),
             traffic,
             relay_tx_shaper: ShaperQueue::new(
                 relay_tx_rate,
@@ -2011,10 +2019,11 @@ impl NodeState {
             if !self.enforce_acl(packet, Direction::Outbound, peer) {
                 continue;
             }
-            if let Some(action) = self.send_frame_to(
+            if let Some(action) = self.send_payload_to(
                 now,
                 peer,
-                &Frame::new(msg_type::FLOOD, payload.clone()),
+                msg_type::FLOOD,
+                &payload,
             ) {
                 actions.push(action);
             }
@@ -2113,10 +2122,11 @@ impl NodeState {
                 .traffic
                 .flood_forwarded_bytes
                 .saturating_add(packet.len() as u64);
-            if let Some(action) = self.send_frame_to(
+            if let Some(action) = self.send_payload_to(
                 now,
                 peer,
-                &Frame::new(msg_type::FLOOD, forwarded_payload.clone()),
+                msg_type::FLOOD,
+                &forwarded_payload,
             ) {
                 actions.push(action);
             }
@@ -3651,10 +3661,12 @@ impl NodeState {
             ));
         }
         for item in ready_tx {
-            if let Some(action) = self.send_frame_on_path_ready(
+            if let Some(action) = self.send_payload_on_path_ready(
                 item.node_id,
                 item.endpoint,
-                &item.frame,
+                item.frame.msg_type,
+                item.frame.flags,
+                &item.frame.payload,
             ) {
                 actions.push(action);
             }
@@ -3992,33 +4004,38 @@ impl NodeState {
         if self.revoked.contains(&node_id) {
             return (Vec::new(), false);
         }
-        let frame = {
-            let Some(session) = self.sessions.get_mut(&node_id) else {
-                return (Vec::new(), false);
-            };
-            if matches!(
-                endpoint,
-                LinkEndpoint::Relay { peer, .. }
-                    | LinkEndpoint::TlsRelay { peer, .. }
-                    | LinkEndpoint::WssRelay { peer, .. }
-                    | LinkEndpoint::PollRelay { peer, .. }
-                    if peer != node_id
-            ) {
-                return (Vec::new(), false);
-            }
-            match session.channel.open(sealed) {
-                Ok(plaintext) => match Frame::decode(&plaintext) {
-                    Ok(frame) => {
-                        session.last_rx = now;
-                        frame
-                    }
-                    Err(_) => return (Vec::new(), false),
-                },
-                Err(_) => return (Vec::new(), false),
-            }
+        if matches!(
+            endpoint,
+            LinkEndpoint::Relay { peer, .. }
+                | LinkEndpoint::TlsRelay { peer, .. }
+                | LinkEndpoint::WssRelay { peer, .. }
+                | LinkEndpoint::PollRelay { peer, .. }
+                if peer != node_id
+        ) {
+            return (Vec::new(), false);
+        }
+        let mut plaintext = self.recv_pool.take();
+        let Some(session) = self.sessions.get_mut(&node_id) else {
+            self.recv_pool.recycle(plaintext);
+            return (Vec::new(), false);
+        };
+        if session
+            .channel
+            .open_into(sealed, &mut plaintext)
+            .is_err()
+        {
+            self.recv_pool.recycle(plaintext);
+            return (Vec::new(), false);
+        }
+        session.last_rx = now;
+        let frame = match Frame::decode_bytes(
+            self.recv_pool.freeze(plaintext),
+        ) {
+            Ok(frame) => frame,
+            Err(_) => return (Vec::new(), false),
         };
         let relay = !endpoint.is_direct();
-        if is_overlay_data_frame(&frame) {
+        if is_overlay_data_frame(frame.msg_type, &frame.payload) {
             let wire_len = 4usize
                 .saturating_add(sealed.len())
                 .saturating_add(if relay {
@@ -4029,13 +4046,17 @@ impl NodeState {
                     0
                 });
             if relay && !self.config.p2p && self.relay_rx_shaper.is_enabled() {
-                let item = PendingRelayRx {
-                    node_id,
-                    endpoint,
-                    frame: frame.clone(),
+                let outcome = self.relay_rx_shaper.push_lazy(
+                    now,
+                    || PendingRelayRx {
+                        node_id,
+                        endpoint,
+                        frame: frame.clone(),
+                        wire_len,
+                    },
                     wire_len,
-                };
-                match self.relay_rx_shaper.push(now, item, wire_len) {
+                );
+                match outcome {
                     ShaperPush::Ready => {}
                     ShaperPush::Queued | ShaperPush::Dropped => {
                         self.update_shaper_traffic();
@@ -4125,11 +4146,9 @@ impl NodeState {
             msg_type::DATA => {
                 self.handle_inbound_ip(now, from_node, &frame.payload)
             }
-            msg_type::E2E => self.handle_e2e_frame(
-                now,
-                from_node,
-                &frame.payload,
-            ),
+            msg_type::E2E => {
+                self.handle_e2e_frame(now, from_node, frame.payload)
+            }
             msg_type::FLOOD => {
                 self.handle_flood(now, from_node, &frame.payload)
             }
@@ -4768,18 +4787,31 @@ impl NodeState {
     ) -> Option<Action> {
         let session = self.e2e_channels.get_mut(&peer)?;
         let sealed = body.strip_prefix(DATA_MAGIC.as_slice())?;
-        let plaintext = session.channel.open(sealed).ok()?;
-        let frame = Frame::decode(&plaintext).ok()?;
+        let mut plaintext =
+            std::mem::take(&mut self.e2e_recv_buffer);
+        if session.channel.open_into(sealed, &mut plaintext).is_err() {
+            self.e2e_recv_buffer = plaintext;
+            return None;
+        }
+        let Some(frame) = Frame::decode(&plaintext).ok() else {
+            self.e2e_recv_buffer = plaintext;
+            return None;
+        };
+        self.e2e_recv_buffer = plaintext;
         if frame.msg_type != msg_type::PING
             || frame.payload.len() != 8
         {
             return None;
         }
-        let pong = Frame::new(msg_type::PONG, frame.payload)
-            .encode()
+        let pong = Frame::new(msg_type::PONG, frame.payload);
+        let header = pong.encode_header().ok()?;
+        let body = session
+            .channel
+            .seal_prefixed_parts(
+                &DATA_MAGIC,
+                &[&header, pong.payload.as_ref()],
+            )
             .ok()?;
-        let mut body = DATA_MAGIC.to_vec();
-        body.extend_from_slice(&session.channel.seal(&pong).ok()?);
         self.send_e2e_wrapped(
             now,
             peer,
@@ -4795,32 +4827,32 @@ impl NodeState {
         &mut self,
         now: Instant,
         from_node: NodeId,
-        payload: &[u8],
+        payload: Bytes,
     ) -> Vec<Action> {
-        let Ok(envelope) = E2eEnvelope::decode(payload) else {
+        let Ok(header) = E2eEnvelope::decode_header(&payload) else {
             self.e2e_dropped += 1;
             return Vec::new();
         };
-        if self.revoked.contains(&envelope.src)
-            || self.revoked.contains(&envelope.dst)
+        if self.revoked.contains(&header.src)
+            || self.revoked.contains(&header.dst)
         {
             self.e2e_dropped += 1;
             return Vec::new();
         }
-        if envelope.src == self.local_id {
+        if header.src == self.local_id {
             self.e2e_dropped += 1;
             return Vec::new();
         }
-        if envelope.dst != self.local_id {
-            if envelope.ttl <= 1 {
+        if header.dst != self.local_id {
+            if header.ttl <= 1 {
                 self.e2e_dropped += 1;
                 return Vec::new();
             }
-            let Some(route) = self.routes.lookup(envelope.destination) else {
+            let Some(route) = self.routes.lookup(header.destination) else {
                 self.e2e_dropped += 1;
                 return Vec::new();
             };
-            if route.origin != envelope.dst {
+            if route.origin != header.dst {
                 self.e2e_dropped += 1;
                 return Vec::new();
             }
@@ -4832,17 +4864,15 @@ impl NodeState {
                 self.e2e_dropped += 1;
                 return Vec::new();
             }
-            let flow_hash = e2e_flow_hash(&envelope);
-            let mut forwarded = envelope;
-            forwarded.ttl -= 1;
-            let Ok(encoded) = forwarded.encode() else {
-                self.e2e_dropped += 1;
-                return Vec::new();
-            };
-            let Some(action) = self.send_frame_with_flow(
+            let flow_hash = e2e_flow_hash(&header);
+            let mut forwarded = payload.to_vec();
+            forwarded[2] -= 1;
+            let Some(action) = self.send_payload_with_flow(
                 now,
                 next_hop,
-                &Frame::new(msg_type::E2E, encoded),
+                msg_type::E2E,
+                0,
+                &forwarded,
                 Some(flow_hash),
             ) else {
                 self.e2e_dropped += 1;
@@ -4851,7 +4881,7 @@ impl NodeState {
             self.e2e_forwarded += 1;
             return vec![action];
         }
-        let Some(route) = self.routes.lookup(envelope.destination) else {
+        let Some(route) = self.routes.lookup(header.destination) else {
             self.e2e_dropped += 1;
             return Vec::new();
         };
@@ -4859,41 +4889,52 @@ impl NodeState {
             self.e2e_dropped += 1;
             return Vec::new();
         }
-        match envelope.kind {
+        let body = payload.slice(header.header_len..);
+        match header.kind {
             E2eKind::Handshake => {
-                let Some(peer_ip) = self.origin_ip(envelope.src) else {
+                let Some(peer_ip) = self.origin_ip(header.src) else {
                     self.e2e_dropped += 1;
                     return Vec::new();
                 };
                 self.handle_e2e_handshake(
                     now,
-                    envelope.src,
+                    header.src,
                     peer_ip,
-                    &envelope.body,
+                    &body,
                 )
             }
             E2eKind::Data => {
-                if !self.e2e_channels.contains_key(&envelope.src) {
+                if !self.e2e_channels.contains_key(&header.src) {
                     self.e2e_dropped += 1;
-                    return self.start_e2e_handshake(now, envelope.src);
+                    return self.start_e2e_handshake(now, header.src);
                 }
+                let mut packet =
+                    std::mem::take(&mut self.e2e_recv_buffer);
                 let opened = self
                     .e2e_channels
-                    .get_mut(&envelope.src)
-                    .map(|session| session.channel.open(&envelope.body));
-                let Ok(mut packet) = opened.unwrap_or_else(|| {
-                    Err(bincore_crypto::CryptoError::WrongSession)
-                }) else {
-                    self.e2e_dropped += 1;
-                    return Vec::new();
-                };
-                if ip::destination(&packet) != Some(envelope.destination)
-                    || !ip::set_packet_ttl(&mut packet, envelope.ttl)
-                {
+                    .get_mut(&header.src)
+                    .map(|session| {
+                        session.channel.open_into(&body, &mut packet)
+                    })
+                    .unwrap_or(Err(
+                        bincore_crypto::CryptoError::WrongSession,
+                    ));
+                if opened.is_err() {
+                    self.e2e_recv_buffer = packet;
                     self.e2e_dropped += 1;
                     return Vec::new();
                 }
-                self.handle_inbound_ip(now, envelope.src, &packet)
+                if ip::destination(&packet) != Some(header.destination)
+                    || !ip::set_packet_ttl(&mut packet, header.ttl)
+                {
+                    self.e2e_recv_buffer = packet;
+                    self.e2e_dropped += 1;
+                    return Vec::new();
+                }
+                let actions =
+                    self.handle_inbound_ip(now, header.src, &packet);
+                self.e2e_recv_buffer = packet;
+                actions
             }
         }
     }
@@ -5139,6 +5180,23 @@ impl NodeState {
         self.send_frame_with_flow(now, node_id, frame, None)
     }
 
+    fn send_payload_to(
+        &mut self,
+        now: Instant,
+        node_id: NodeId,
+        msg_type: u8,
+        payload: &[u8],
+    ) -> Option<Action> {
+        self.send_payload_with_flow(
+            now,
+            node_id,
+            msg_type,
+            0,
+            payload,
+            None,
+        )
+    }
+
     fn send_frame_with_flow(
         &mut self,
         now: Instant,
@@ -5146,12 +5204,38 @@ impl NodeState {
         frame: &Frame,
         flow_hash: Option<u64>,
     ) -> Option<Action> {
+        self.send_payload_with_flow(
+            now,
+            node_id,
+            frame.msg_type,
+            frame.flags,
+            &frame.payload,
+            flow_hash,
+        )
+    }
+
+    fn send_payload_with_flow(
+        &mut self,
+        now: Instant,
+        node_id: NodeId,
+        msg_type: u8,
+        flags: u8,
+        payload: &[u8],
+        flow_hash: Option<u64>,
+    ) -> Option<Action> {
         let now_ms = self.millis(now);
         let endpoint = self
             .sessions
             .get(&node_id)?
             .endpoint_for_flow(now_ms, flow_hash)?;
-        self.send_frame_on_path(now, node_id, endpoint, frame)
+        self.send_payload_on_path(
+            now,
+            node_id,
+            endpoint,
+            msg_type,
+            flags,
+            payload,
+        )
     }
 
     fn send_frame_on_path(
@@ -5161,44 +5245,77 @@ impl NodeState {
         endpoint: LinkEndpoint,
         frame: &Frame,
     ) -> Option<Action> {
-        if self.should_shape_tx(node_id, endpoint, frame) {
-            let wire_len = self.data_wire_len(endpoint, frame)?;
-            let item = PendingRelayTx {
-                node_id,
-                endpoint,
-                frame: frame.clone(),
-            };
-            let outcome = self.relay_tx_shaper.push(now, item, wire_len);
+        self.send_payload_on_path(
+            now,
+            node_id,
+            endpoint,
+            frame.msg_type,
+            frame.flags,
+            &frame.payload,
+        )
+    }
+
+    fn send_payload_on_path(
+        &mut self,
+        now: Instant,
+        node_id: NodeId,
+        endpoint: LinkEndpoint,
+        msg_type: u8,
+        flags: u8,
+        payload: &[u8],
+    ) -> Option<Action> {
+        if self.should_shape_tx(node_id, endpoint, msg_type, payload) {
+            let wire_len = self.data_wire_len(endpoint, payload.len())?;
+            let outcome = self.relay_tx_shaper.push_lazy(
+                now,
+                || PendingRelayTx {
+                    node_id,
+                    endpoint,
+                    frame: Frame {
+                        msg_type,
+                        flags,
+                        payload: Bytes::copy_from_slice(payload),
+                    },
+                },
+                wire_len,
+            );
             self.update_shaper_traffic();
             return match outcome {
-                ShaperPush::Ready => {
-                    self.send_frame_on_path_ready(node_id, endpoint, frame)
-                }
+                ShaperPush::Ready => self.send_payload_on_path_ready(
+                    node_id, endpoint, msg_type, flags, payload,
+                ),
                 ShaperPush::Queued | ShaperPush::Dropped => None,
             };
         }
-        self.send_frame_on_path_ready(node_id, endpoint, frame)
+        self.send_payload_on_path_ready(
+            node_id, endpoint, msg_type, flags, payload,
+        )
     }
 
     fn should_shape_tx(
         &self,
         node_id: NodeId,
         endpoint: LinkEndpoint,
-        frame: &Frame,
+        msg_type: u8,
+        payload: &[u8],
     ) -> bool {
         self.sessions.contains_key(&node_id)
             && !self.config.p2p
             && !endpoint.is_direct()
-            && is_overlay_data_frame(frame)
+            && is_overlay_data_frame(msg_type, payload)
             && self.relay_tx_shaper.is_enabled()
     }
 
     fn data_wire_len(
         &self,
         endpoint: LinkEndpoint,
-        frame: &Frame,
+        payload_len: usize,
     ) -> Option<usize> {
-        let plaintext_len = frame.encode().ok()?.len();
+        if payload_len > MAX_FRAME_PAYLOAD {
+            return None;
+        }
+        let plaintext_len =
+            FRAME_HEADER_LEN.saturating_add(payload_len);
         Some(
             plaintext_len
                 .saturating_add(4 + DATA_HEADER_LEN + TAG_LEN)
@@ -5214,32 +5331,37 @@ impl NodeState {
         )
     }
 
-    fn send_frame_on_path_ready(
+    fn send_payload_on_path_ready(
         &mut self,
         node_id: NodeId,
         endpoint: LinkEndpoint,
-        frame: &Frame,
+        msg_type: u8,
+        flags: u8,
+        payload: &[u8],
     ) -> Option<Action> {
         if !self.sessions.contains_key(&node_id) {
             return None;
         }
+        if payload.len() > MAX_FRAME_PAYLOAD {
+            return None;
+        }
         let relay = !endpoint.is_direct();
-        let data_frame = is_overlay_data_frame(frame);
-        let plaintext = frame.encode().ok()?;
-        let wire_len = self.data_wire_len(endpoint, frame)?;
-        let sealed = self
+        let data_frame = is_overlay_data_frame(msg_type, payload);
+        let wire_len = self.data_wire_len(endpoint, payload.len())?;
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        header[0] = msg_type;
+        header[1] = flags;
+        header[2..].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        let data = self
             .sessions
             .get_mut(&node_id)?
             .channel
-            .seal(&plaintext)
+            .seal_prefixed_parts(&DATA_MAGIC, &[&header, payload])
             .ok()?;
         if data_frame {
             self.record_tx_traffic(node_id, relay, wire_len);
             self.record_path_tx(node_id, endpoint, wire_len);
         }
-        let mut data = Vec::with_capacity(4 + sealed.len());
-        data.extend_from_slice(&DATA_MAGIC);
-        data.extend_from_slice(&sealed);
         let action = self.wrap_action(endpoint, data);
         if matches!(endpoint, LinkEndpoint::TcpDirect(_)) {
             self.tcp_direct_tx_frames =

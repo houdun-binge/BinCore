@@ -24,6 +24,7 @@ bincore-traffic = { path = "../bincore-traffic" }
 bincore-tun = { path = "../bincore-tun" }
 bincore-wg = { path = "../bincore-wg" }
 blake3.workspace = true
+bytes.workspace = true
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "log"] }
 rand.workspace = true
 socket2.workspace = true

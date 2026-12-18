@@ -277,6 +277,19 @@ impl<T> ShaperQueue<T> {
         payload: T,
         bytes: usize,
     ) -> ShaperPush {
+        self.push_lazy(now, || payload, bytes)
+    }
+
+    /// 仅在确实需要入队时才构造 payload，避免 Ready/Dropped 路径上的克隆。
+    pub fn push_lazy<F>(
+        &mut self,
+        now: Instant,
+        make_payload: F,
+        bytes: usize,
+    ) -> ShaperPush
+    where
+        F: FnOnce() -> T,
+    {
         if !self.bucket.is_enabled() {
             return ShaperPush::Ready;
         }
@@ -303,7 +316,7 @@ impl<T> ShaperQueue<T> {
             .deferred_bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         self.queue.push_back(QueuedItem {
-            payload,
+            payload: make_payload(),
             bytes,
             enqueued_at: now,
         });

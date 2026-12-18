@@ -35,7 +35,11 @@ impl Tlv {
         bytes: &[u8],
         is_known: impl Fn(u16) -> bool,
     ) -> Result<Vec<Tlv>, ProtoError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(if bytes.is_empty() {
+            0
+        } else {
+            (bytes.len() / 16).clamp(1, 16)
+        });
         let mut pos = 0;
         while pos < bytes.len() {
             if bytes.len() - pos < TLV_HEADER_LEN {
@@ -49,14 +53,15 @@ impl Tlv {
             if bytes.len() - pos < len {
                 return Err(ProtoError::TlvTruncated);
             }
-            let value = bytes[pos..pos + len].to_vec();
-            pos += len;
             if !is_known(kind) {
                 if critical {
                     return Err(ProtoError::UnsupportedCriticalTlv(kind));
                 }
+                pos += len;
                 continue;
             }
+            let value = bytes[pos..pos + len].to_vec();
+            pos += len;
             out.push(Tlv {
                 kind,
                 critical,

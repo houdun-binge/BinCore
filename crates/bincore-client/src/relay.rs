@@ -7,12 +7,13 @@ use bincore_crypto::Identity;
 use bincore_relay::{
     client_h2_tls_config, client_tls_config, client_websocket_tls_config,
     connect_h2_websocket, connect_h3_websocket, connect_websocket,
-    decode_poll_tls_frames, read_poll_http_response, read_wire_message,
+    decode_poll_tls_frames_owned, read_poll_http_response, read_wire_message,
     write_poll_http_request, write_wire_message, H2WebSocketStream,
     PollMessage, PollOutbox, RelayFraming, RelayWireMessage,
     RelayWireReader, TlsAuthentication, TlsFrame, TlsTrust,
     WebSocketRole,
 };
+use bytes::Bytes;
 use rand::RngCore;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -54,11 +55,11 @@ pub(crate) enum SecureRelayEvent {
     },
     Signal {
         server: RendezvousEndpoint,
-        payload: Vec<u8>,
+        payload: Bytes,
     },
     Relay {
         server: RendezvousEndpoint,
-        payload: Vec<u8>,
+        payload: Bytes,
     },
 }
 
@@ -299,7 +300,7 @@ impl SecureRelayPool {
     ) {
         self.send(
             server,
-            RelayWireMessage::Frame(TlsFrame::Signal(payload)),
+            RelayWireMessage::Frame(TlsFrame::Signal(payload.into())),
         );
     }
 
@@ -310,7 +311,7 @@ impl SecureRelayPool {
     ) {
         self.send(
             server,
-            RelayWireMessage::Frame(TlsFrame::Relay(payload)),
+            RelayWireMessage::Frame(TlsFrame::Relay(payload.into())),
         );
     }
 
@@ -1062,7 +1063,10 @@ async fn run_poll_ready(
                         frames,
                     } if response_session == session_id => {
                         if !frames.is_empty() {
-                            let decoded = decode_poll_tls_frames(&frames)
+                            let decoded =
+                                decode_poll_tls_frames_owned(Bytes::from(
+                                    frames,
+                                ))
                                 .map_err(|error| error.to_string())?;
                             for frame in decoded {
                                 match frame {
@@ -1313,7 +1317,7 @@ mod tests {
         )
         .unwrap());
         let mut connection = PollHttpConnection::new(spec, connector);
-        let frames = TlsFrame::Signal(vec![1, 2, 3, 4])
+        let frames = TlsFrame::Signal(vec![1, 2, 3, 4].into())
             .encode()
             .unwrap();
         let message = PollMessage::Send {

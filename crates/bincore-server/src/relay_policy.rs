@@ -103,6 +103,15 @@ pub enum RelaySubmit {
     Rejected,
 }
 
+pub enum RelayImmediateSubmit {
+    /// 令牌已扣减，调用方可直接发送，无需构造异步任务。
+    Ready,
+    /// 当前无法立即发送且允许排队，调用方应创建任务并调用 `submit_at`。
+    Queue,
+    /// 禁用队列且令牌不足，或队列已满；拒绝统计已累计。
+    Rejected,
+}
+
 struct QueuedJob {
     network: Option<[u8; 16]>,
     bytes: usize,
@@ -338,6 +347,43 @@ impl RelayTraffic {
         }
         state.policy_revision = state.policy_revision.saturating_add(1);
         Ok(())
+    }
+
+    /// 尝试立即准入，或在启用队列时延迟转发。
+    pub fn try_submit_immediate_at(
+        &self,
+        now: Instant,
+        source: NodeId,
+        network: Option<[u8; 16]>,
+        bytes: usize,
+    ) -> RelayImmediateSubmit {
+        let mut state = self.lock();
+        let policy = state.policy;
+        if !policy.queue_enabled {
+            if self.admit_locked(&mut state, now, source, network, bytes) {
+                return RelayImmediateSubmit::Ready;
+            }
+            reject(&mut state, now, source, network, bytes);
+            return RelayImmediateSubmit::Rejected;
+        }
+        prune_expired(&mut state, now);
+        let source_idle = state
+            .sources
+            .get(&source)
+            .is_none_or(|entry| entry.queue.is_empty());
+        if state.queued_packets == 0
+            && source_idle
+            && self.admit_locked(&mut state, now, source, network, bytes)
+        {
+            return RelayImmediateSubmit::Ready;
+        }
+        if state.queued_packets >= MAX_QUEUED_PACKETS
+            || state.queued_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES
+        {
+            reject(&mut state, now, source, network, bytes);
+            return RelayImmediateSubmit::Rejected;
+        }
+        RelayImmediateSubmit::Queue
     }
 
     /// 尝试立即准入，或在启用队列时延迟转发。
@@ -959,6 +1005,36 @@ mod tests {
             node(2),
             1_000
         ));
+    }
+
+    #[test]
+    fn immediate_submit_reports_queue_without_allocating_or_counting() {
+        let start = Instant::now();
+        let burst = usize::try_from(MIN_RELAY_BURST_BYTES).unwrap();
+        let queued = RelayTraffic::with_policy(start, 10, 0, 0, true);
+        assert!(matches!(
+            queued.try_submit_immediate_at(start, node(1), None, burst),
+            RelayImmediateSubmit::Ready
+        ));
+        assert!(matches!(
+            queued.try_submit_immediate_at(start, node(1), None, 1_000),
+            RelayImmediateSubmit::Queue
+        ));
+        let snapshot = queued.snapshot();
+        assert_eq!(snapshot.deferred_packets, 0);
+        assert_eq!(snapshot.queued_packets, 0);
+        assert_eq!(snapshot.rate_limited_packets, 0);
+
+        let rejecting = RelayTraffic::new(start, 10, 0);
+        assert!(matches!(
+            rejecting.try_submit_immediate_at(start, node(1), None, burst),
+            RelayImmediateSubmit::Ready
+        ));
+        assert!(matches!(
+            rejecting.try_submit_immediate_at(start, node(1), None, 1_000),
+            RelayImmediateSubmit::Rejected
+        ));
+        assert_eq!(rejecting.snapshot().rate_limited_packets, 1);
     }
 
     #[test]

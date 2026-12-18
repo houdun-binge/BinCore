@@ -427,8 +427,8 @@ mod tests {
         std::fs::remove_file(&target).unwrap();
     }
 
-    #[test]
-    fn replaces_an_unserved_private_socket() {
+    #[tokio::test]
+    async fn replaces_an_unserved_private_socket() {
         let path = unique_socket();
         let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))

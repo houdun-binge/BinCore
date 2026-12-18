@@ -268,7 +268,6 @@ struct PmtuProbe {
 struct PmtuTracker {
     enabled: bool,
     started: bool,
-    overlay_payload: usize,
     candidates: Vec<usize>,
     next_index: usize,
     active: Option<PmtuProbe>,
@@ -293,7 +292,6 @@ impl PmtuTracker {
         Self {
             enabled: false,
             started: false,
-            overlay_payload,
             candidates,
             next_index: 0,
             active: None,

@@ -600,7 +600,9 @@ impl RelayEnvelope {
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, SignalError> {
+    pub fn decode_endpoints(
+        bytes: &[u8],
+    ) -> Result<(NodeId, NodeId), SignalError> {
         if bytes.len() < RELAY_HEADER_LEN {
             return Err(SignalError::TooShort);
         }
@@ -611,9 +613,14 @@ impl RelayEnvelope {
         src.copy_from_slice(&bytes[4..20]);
         let mut dst = [0u8; 16];
         dst.copy_from_slice(&bytes[20..36]);
+        Ok((NodeId(src), NodeId(dst)))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SignalError> {
+        let (src, dst) = Self::decode_endpoints(bytes)?;
         Ok(Self {
-            src: NodeId(src),
-            dst: NodeId(dst),
+            src,
+            dst,
             payload: bytes[RELAY_HEADER_LEN..].to_vec(),
         })
     }
@@ -793,5 +800,9 @@ mod tests {
         };
         let bytes = envelope.encode();
         assert_eq!(RelayEnvelope::decode(&bytes).unwrap(), envelope);
+        assert_eq!(
+            RelayEnvelope::decode_endpoints(&bytes).unwrap(),
+            (envelope.src, envelope.dst)
+        );
     }
 }

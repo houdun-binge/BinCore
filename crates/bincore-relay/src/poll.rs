@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use bytes::Bytes;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
@@ -334,11 +335,10 @@ pub fn encode_poll_tls_frames(
 ) -> Result<Vec<u8>, RelayError> {
     let mut out = Vec::new();
     for frame in frames {
-        let encoded = frame.encode()?;
-        if out.len().saturating_add(encoded.len()) > POLL_MAX_DATA_BYTES {
+        frame.encode_into(&mut out)?;
+        if out.len() > POLL_MAX_DATA_BYTES {
             return Err(RelayError::FrameTooLarge);
         }
-        out.extend_from_slice(&encoded);
     }
     Ok(out)
 }
@@ -349,41 +349,62 @@ pub fn decode_poll_tls_frames(
     let mut frames = Vec::new();
     let mut offset = 0usize;
     while offset < bytes.len() {
-        if bytes.len() - offset < TLS_FRAME_HEADER_LEN {
-            return Err(RelayError::Protocol(
-                "poll frame header is truncated",
-            ));
-        }
-        if bytes[offset..offset + 4] != TLS_RELAY_MAGIC
-            || bytes[offset + 4] != TLS_RELAY_VERSION
-        {
-            return Err(RelayError::Protocol(
-                "invalid relay frame inside poll payload",
-            ));
-        }
-        let length = u32::from_be_bytes(
-            bytes[offset + 6..offset + 10].try_into().map_err(
-                |_| RelayError::Protocol("invalid relay frame length"),
-            )?,
-        ) as usize;
-        if length > MAX_TLS_FRAME_LEN {
-            return Err(RelayError::FrameTooLarge);
-        }
-        let total = TLS_FRAME_HEADER_LEN
-            .checked_add(length)
-            .ok_or(RelayError::FrameTooLarge)?;
-        let end = offset
-            .checked_add(total)
-            .ok_or(RelayError::FrameTooLarge)?;
-        if end > bytes.len() {
-            return Err(RelayError::Protocol(
-                "poll frame body is truncated",
-            ));
-        }
+        let end = next_poll_tls_frame_end(bytes, offset)?;
         frames.push(TlsFrame::decode(&bytes[offset..end])?);
         offset = end;
     }
     Ok(frames)
+}
+
+pub fn decode_poll_tls_frames_owned(
+    bytes: Bytes,
+) -> Result<Vec<TlsFrame>, RelayError> {
+    let mut frames = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = next_poll_tls_frame_end(&bytes, offset)?;
+        frames.push(TlsFrame::decode_owned(bytes.slice(offset..end))?);
+        offset = end;
+    }
+    Ok(frames)
+}
+
+fn next_poll_tls_frame_end(
+    bytes: &[u8],
+    offset: usize,
+) -> Result<usize, RelayError> {
+    if bytes.len() - offset < TLS_FRAME_HEADER_LEN {
+        return Err(RelayError::Protocol(
+            "poll frame header is truncated",
+        ));
+    }
+    if bytes[offset..offset + 4] != TLS_RELAY_MAGIC
+        || bytes[offset + 4] != TLS_RELAY_VERSION
+    {
+        return Err(RelayError::Protocol(
+            "invalid relay frame inside poll payload",
+        ));
+    }
+    let length = u32::from_be_bytes(
+        bytes[offset + 6..offset + 10].try_into().map_err(|_| {
+            RelayError::Protocol("invalid relay frame length")
+        })?,
+    ) as usize;
+    if length > MAX_TLS_FRAME_LEN {
+        return Err(RelayError::FrameTooLarge);
+    }
+    let total = TLS_FRAME_HEADER_LEN
+        .checked_add(length)
+        .ok_or(RelayError::FrameTooLarge)?;
+    let end = offset
+        .checked_add(total)
+        .ok_or(RelayError::FrameTooLarge)?;
+    if end > bytes.len() {
+        return Err(RelayError::Protocol(
+            "poll frame body is truncated",
+        ));
+    }
+    Ok(end)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -994,7 +1015,9 @@ mod tests {
     fn poll_messages_round_trip_and_reject_invalid_frames() {
         let authentication = authentication();
         let frames =
-            encode_poll_tls_frames(&[TlsFrame::Relay(vec![1, 2, 3])])
+            encode_poll_tls_frames(&[TlsFrame::Relay(
+                vec![1, 2, 3].into(),
+            )])
                 .expect("frames");
         let messages = [
             PollMessage::Open,
@@ -1063,7 +1086,7 @@ mod tests {
             let mut payload = payload.clone();
             payload[0] = index;
             outbox
-                .push(TlsFrame::Relay(payload.clone()))
+                .push(TlsFrame::Relay(payload.clone().into()))
                 .expect("push");
         }
         let first = outbox.poll(0);
@@ -1087,10 +1110,12 @@ mod tests {
         let mut outbox = PollOutbox::new();
         let payload = vec![0x11u8; 100 * 1024];
         for _ in 0..20 {
-            outbox.push(TlsFrame::Relay(payload.clone())).unwrap();
+            outbox
+                .push(TlsFrame::Relay(payload.clone().into()))
+                .unwrap();
         }
         assert!(matches!(
-            outbox.push(TlsFrame::Relay(payload)),
+            outbox.push(TlsFrame::Relay(payload.into())),
             Err(RelayError::FrameTooLarge)
         ));
     }
@@ -1099,7 +1124,9 @@ mod tests {
     fn outbox_and_poll_message_accept_a_maximum_size_relay_frame() {
         let mut outbox = PollOutbox::new();
         outbox
-            .push(TlsFrame::Relay(vec![0x5a; MAX_TLS_FRAME_LEN]))
+            .push(TlsFrame::Relay(
+                vec![0x5a; MAX_TLS_FRAME_LEN].into(),
+            ))
             .expect("push maximum frame");
         let batch = outbox.poll(0);
         assert_eq!(batch.sequence, 1);

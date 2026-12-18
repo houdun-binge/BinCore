@@ -107,16 +107,9 @@ impl CongestionController {
         self.tokens = self.tokens.min(2.0 * mss as f64);
     }
 
+    #[cfg(test)]
     pub fn cwnd(&self) -> usize {
         self.cwnd as usize
-    }
-
-    pub fn pacing_rate(&self) -> f64 {
-        self.pacing_rate
-    }
-
-    pub fn delivery_rate(&self) -> f64 {
-        self.delivery_rate
     }
 
     pub fn srtt(&self) -> Option<Duration> {
@@ -133,10 +126,6 @@ impl CongestionController {
 
     pub fn ack_events(&self) -> u64 {
         self.ack_events
-    }
-
-    pub fn paced_bytes(&self) -> u64 {
-        self.paced_bytes
     }
 
     fn refill(&mut self, now: Instant) {
@@ -256,19 +245,6 @@ impl CongestionController {
         allowed
     }
 
-    /// 下一次 pacing 令牌足够发送至少 `needed` 字节的等待时间。
-    pub fn time_until_tokens(&self, now: Instant, needed: usize) -> Duration {
-        let needed = needed.min(self.config.mss.max(1)) as f64;
-        let mut tokens = self.tokens;
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        tokens = (tokens + self.pacing_rate * elapsed.as_secs_f64())
-            .min(2.0 * self.config.mss as f64);
-        if tokens >= needed {
-            return Duration::ZERO;
-        }
-        let missing = needed - tokens;
-        Duration::from_secs_f64((missing / self.pacing_rate).clamp(0.0, 1.0))
-    }
 }
 
 #[cfg(test)]

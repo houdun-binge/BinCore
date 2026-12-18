@@ -1,5 +1,5 @@
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
@@ -101,6 +101,32 @@ impl SecureChannel {
 
     /// 加密明文并输出 `session_id || counter || ciphertext`。
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.seal_prefixed(&[], plaintext)
+    }
+
+    /// 加密明文并直接输出 `prefix || session_id || counter || ciphertext`，
+    /// 避免调用方再分配一次缓冲区拼接协议魔数。
+    pub fn seal_prefixed(
+        &mut self,
+        prefix: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.seal_prefixed_parts(prefix, &[plaintext])
+    }
+
+    /// 将多个明文字段直接写入同一输出缓冲区后原地加密，避免调用方先拼接
+    /// 临时明文 Vec。
+    pub fn seal_prefixed_parts(
+        &mut self,
+        prefix: &[u8],
+        parts: &[&[u8]],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let plaintext_len = parts
+            .iter()
+            .try_fold(0usize, |total, part| {
+                total.checked_add(part.len())
+            })
+            .ok_or(CryptoError::MessageTooLarge)?;
         if self.exhausted {
             return Err(CryptoError::CounterExhausted);
         }
@@ -114,24 +140,43 @@ impl SecureChannel {
             ChaCha20Poly1305::new(Key::from_slice(self.tx_key.as_slice()));
         let nonce = build_nonce(counter);
         let aad = build_aad(&self.session_id, counter);
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| CryptoError::Aead)?;
-        let mut out = Vec::with_capacity(DATA_HEADER_LEN + ciphertext.len());
+        let mut out = Vec::with_capacity(
+            prefix.len() + DATA_HEADER_LEN + plaintext_len + TAG_LEN,
+        );
+        out.extend_from_slice(prefix);
         out.extend_from_slice(&self.session_id);
         out.extend_from_slice(&counter.to_be_bytes());
-        out.extend_from_slice(&ciphertext);
+        let payload_start = out.len();
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        let tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &aad,
+                &mut out[payload_start..],
+            )
+            .map_err(|_| CryptoError::Aead)?;
+        out.extend_from_slice(tag.as_slice());
         Ok(out)
     }
 
     /// 认证并解密，先通过 AEAD 认证再更新防重放窗口。
     pub fn open(&mut self, datagram: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut plaintext = Vec::with_capacity(
+            datagram.len().saturating_sub(DATA_HEADER_LEN + TAG_LEN),
+        );
+        self.open_into(datagram, &mut plaintext)?;
+        Ok(plaintext)
+    }
+
+    /// 认证并解密到可复用的接收缓冲区。
+    pub fn open_into(
+        &mut self,
+        datagram: &[u8],
+        plaintext: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        plaintext.clear();
         if datagram.len() < DATA_HEADER_LEN + TAG_LEN {
             return Err(CryptoError::TooShort);
         }
@@ -145,19 +190,28 @@ impl SecureChannel {
             ChaCha20Poly1305::new(Key::from_slice(self.rx_key.as_slice()));
         let nonce = build_nonce(counter);
         let aad = build_aad(&self.session_id, counter);
-        let plaintext = cipher
-            .decrypt(
+        let tag_start = datagram.len() - TAG_LEN;
+        plaintext.extend_from_slice(
+            &datagram[DATA_HEADER_LEN..tag_start],
+        );
+        let tag = Tag::from_slice(&datagram[tag_start..]);
+        if cipher
+            .decrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &datagram[DATA_HEADER_LEN..],
-                    aad: &aad,
-                },
+                &aad,
+                plaintext,
+                tag,
             )
-            .map_err(|_| CryptoError::Aead)?;
+            .is_err()
+        {
+            plaintext.clear();
+            return Err(CryptoError::Aead);
+        }
         if !self.replay.check_and_update(counter) {
+            plaintext.clear();
             return Err(CryptoError::Replay);
         }
-        Ok(plaintext)
+        Ok(())
     }
 }
 
@@ -307,5 +361,47 @@ mod tests {
 
         let reply = responder.seal(b"pong").unwrap();
         assert_eq!(initiator.open(&reply).unwrap(), b"pong");
+    }
+
+    #[test]
+    fn prefixed_seal_preserves_prefix_and_wire_format() {
+        let keys = SessionKeys::derive(&[9u8; 32], &[1u8; 32]);
+        let mut initiator = keys.clone().initiator_channel();
+        let mut responder = keys.responder_channel();
+
+        let datagram = initiator
+            .seal_prefixed(&[0xde, 0xad, 0xbe, 0xef], b"payload")
+            .unwrap();
+        assert!(datagram.starts_with(&[0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(
+            responder.open(&datagram[4..]).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn open_into_reuses_buffer_and_does_not_accept_tampered_packet() {
+        let keys = SessionKeys::derive(&[11u8; 32], &[3u8; 32]);
+        let mut initiator = keys.clone().initiator_channel();
+        let mut responder = keys.responder_channel();
+
+        let first = initiator.seal(b"first").unwrap();
+        let second = initiator.seal(b"second").unwrap();
+        let mut buffer = Vec::new();
+        responder.open_into(&first, &mut buffer).unwrap();
+        assert_eq!(buffer, b"first");
+        let capacity = buffer.capacity();
+
+        let mut tampered = second.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            responder.open_into(&tampered, &mut buffer),
+            Err(CryptoError::Aead)
+        ));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), capacity);
+
+        responder.open_into(&second, &mut buffer).unwrap();
+        assert_eq!(buffer, b"second");
     }
 }

@@ -176,11 +176,14 @@ impl Initiator {
                 for (index, channel) in self.channels.iter_mut().enumerate() {
                     match channel.open(sealed) {
                         Ok(plaintext) => {
-                            let frame = Frame::decode(&plaintext)?;
+                            let frame = Frame::decode_owned(plaintext)?;
                             if frame.msg_type == msg_type::PONG
                                 && self
                                     .ping_nonce
-                                    .is_some_and(|nonce| frame.payload == nonce)
+                                    .is_some_and(|nonce| {
+                                        frame.payload.as_ref()
+                                            == nonce.as_slice()
+                                    })
                             {
                                 matched = Some(index);
                             }
@@ -407,7 +410,7 @@ impl Responder {
                 for (index, channel) in self.channels.iter_mut().enumerate() {
                     match channel.open(sealed) {
                         Ok(plaintext) => {
-                            let frame = Frame::decode(&plaintext)?;
+                            let frame = Frame::decode_owned(plaintext)?;
                             if frame.msg_type == msg_type::PING
                                 && frame.payload.len() == 8
                             {

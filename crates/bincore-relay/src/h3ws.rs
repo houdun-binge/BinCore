@@ -488,7 +488,7 @@ mod tests {
             assert_eq!(
                 message,
                 RelayWireMessage::Frame(TlsFrame::Signal(
-                    vec![5, 6, 7]
+                    vec![5, 6, 7].into()
                 ))
             );
             write_wire_message(
@@ -533,9 +533,9 @@ mod tests {
             &mut stream,
             RelayFraming::WebSocket,
             WebSocketRole::Client,
-            &RelayWireMessage::Frame(TlsFrame::Signal(vec![
-                5, 6, 7,
-            ])),
+            &RelayWireMessage::Frame(TlsFrame::Signal(
+                vec![5, 6, 7].into(),
+            )),
         )
         .await
         .unwrap();

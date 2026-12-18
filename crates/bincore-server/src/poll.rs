@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use bincore_proto::NodeId;
 use bincore_relay::{
-    decode_poll_tls_frames, load_server_websocket_tls_config,
+    decode_poll_tls_frames_owned, load_server_websocket_tls_config,
     read_poll_http_request, validate_poll_path, write_poll_http_response,
     PollErrorCode, PollMessage, PollOutbox, RelayWireMessage, TlsFrame,
 };
+use bytes::Bytes;
 use rand::RngCore;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -418,9 +419,10 @@ async fn handle_poll_message(
                     accepted: true,
                 });
             }
-            let decoded = decode_poll_tls_frames(&frames).map_err(|_| {
-                PollErrorCode::Malformed
-            })?;
+            let decoded =
+                decode_poll_tls_frames_owned(Bytes::from(frames)).map_err(
+                    |_| PollErrorCode::Malformed,
+                )?;
             let network_id = principal.network_id;
             let node_id = principal.node_id;
             let outbound = principal.outbound.clone();
@@ -442,7 +444,7 @@ async fn handle_poll_message(
                         hub.forward_relay_payload(
                             network_id,
                             node_id,
-                            &payload,
+                            payload,
                         )
                         .await;
                     }
@@ -748,7 +750,7 @@ mod tests {
         );
 
         let frames = encode_poll_tls_frames(&[
-            TlsFrame::Signal(b"one-signal".to_vec()),
+            TlsFrame::Signal(b"one-signal".to_vec().into()),
         ])
         .unwrap();
         let send = PollMessage::Send {
@@ -786,13 +788,13 @@ mod tests {
             expected_ack
         );
         let event = signal_rx.try_recv().expect("single signal delivery");
-        assert_eq!(event.payload, b"one-signal");
+        assert_eq!(event.payload.as_ref(), b"one-signal");
         assert!(signal_rx.try_recv().is_err());
 
         event
             .reply
             .send(RelayWireMessage::Frame(TlsFrame::Relay(
-                b"server-frame".to_vec(),
+                b"server-frame".to_vec().into(),
             )))
             .await
             .unwrap();
@@ -833,10 +835,12 @@ mod tests {
             other => panic!("unexpected poll response: {other:?}"),
         };
         assert_eq!(sequence, 1);
-        let decoded = decode_poll_tls_frames(&first_frames).unwrap();
+        let decoded =
+            decode_poll_tls_frames_owned(Bytes::from(first_frames)).unwrap();
         assert!(matches!(
             decoded.as_slice(),
-            [TlsFrame::Relay(payload)] if payload == b"server-frame"
+            [TlsFrame::Relay(payload)]
+                if payload.as_ref() == b"server-frame"
         ));
         assert_eq!(
             handle_poll_message(
@@ -921,7 +925,7 @@ mod tests {
                     session_id,
                     sequence: 1,
                     frames: encode_poll_tls_frames(&[TlsFrame::Relay(
-                        b"blocked".to_vec(),
+                        b"blocked".to_vec().into(),
                     )])
                     .unwrap(),
                 },

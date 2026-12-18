@@ -1,5 +1,6 @@
 //! 线格式、内核种类/版本协商与协议常量。
 
+mod buffer_pool;
 mod capability;
 mod e2e;
 mod error;
@@ -9,9 +10,10 @@ mod node;
 mod tlv;
 mod version;
 
+pub use buffer_pool::BufferPool;
 pub use capability::Capabilities;
 pub use e2e::{
-    E2eEnvelope, E2eKind, E2E_HEADER_LEN, E2E_HEADER_LEN_V1,
+    E2eEnvelope, E2eHeader, E2eKind, E2E_HEADER_LEN, E2E_HEADER_LEN_V1,
     E2E_HEADER_LEN_V2, E2E_VERSION,
 };
 pub use error::ProtoError;

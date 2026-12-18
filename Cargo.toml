@@ -33,6 +33,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 blake3 = "1"
+bytes = "1"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 rand = "0.8"

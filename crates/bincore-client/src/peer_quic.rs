@@ -8,6 +8,7 @@ use bincore_quic::{
     endpoint_config, peer_client_config_with_mtu, QuicError,
 };
 use bincore_transport::DATA_MAGIC;
+use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TokioRuntime};
 use tokio::sync::mpsc;
 
@@ -24,6 +25,9 @@ const FAILURE_RETRY: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DISCOVERED_ROUTES: usize = 256;
 const MAX_VERIFIED_ROUTES: usize = 512;
+const RECEIVE_BUFFER_POOL: usize = 128;
+
+type ReceiveBufferPool = Arc<Mutex<Vec<Vec<u8>>>>;
 
 #[derive(Debug)]
 pub(crate) enum PeerQuicEvent {
@@ -52,6 +56,7 @@ struct SharedRoutes {
 pub(crate) struct PeerQuicHandle {
     commands: mpsc::Sender<Command>,
     routes: Arc<Mutex<SharedRoutes>>,
+    receive_buffers: ReceiveBufferPool,
     outbound_enabled: bool,
 }
 
@@ -93,13 +98,6 @@ fn data_session_id(data: &[u8]) -> Option<[u8; 8]> {
     let mut session = [0u8; 8];
     session.copy_from_slice(&data[4..12]);
     Some(session)
-}
-
-fn frame_payload(data: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(4 + data.len());
-    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    frame.extend_from_slice(data);
-    frame
 }
 
 impl PeerQuicHandle {
@@ -172,18 +170,23 @@ impl PeerQuicHandle {
         }
     }
 
+    pub(crate) fn release_receive_buffer(&self, mut buffer: Vec<u8>) {
+        buffer.clear();
+        return_receive_buffer(&self.receive_buffers, buffer);
+    }
+
     /// 仅当目标已配置或会话已有 QUIC 连接时接管报文；否则返回 false，调用方回退 UDP。
     pub(crate) fn try_send(
         &self,
         node_id: NodeId,
         to: SocketAddr,
-        data: &[u8],
-    ) -> bool {
-        let Some(session_id) = data_session_id(data) else {
-            return false;
+        data: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        let Some(session_id) = data_session_id(&data) else {
+            return Err(data);
         };
         if data.len() > MAX_PEER_FRAME {
-            return false;
+            return Err(data);
         }
         let destination = {
             let mut routes = self
@@ -233,15 +236,23 @@ impl PeerQuicHandle {
             })
         };
         let Some(destination) = destination else {
-            return false;
+            return Err(data);
         };
-        self.commands
-            .try_send(Command::Send {
-                destination,
-                session_id,
-                data: data.to_vec(),
-            })
-            .is_ok()
+        match self.commands.try_send(Command::Send {
+            destination,
+            session_id,
+            data,
+        }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(Command::Send {
+                data,
+                ..
+            }))
+            | Err(mpsc::error::TrySendError::Closed(Command::Send {
+                data,
+                ..
+            })) => Err(data),
+        }
     }
 }
 
@@ -295,11 +306,14 @@ pub(crate) fn start(
     let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let (actor_tx, actor_rx) = mpsc::channel(256);
+    let receive_buffers: ReceiveBufferPool =
+        Arc::new(Mutex::new(Vec::new()));
     let server_name = config.server_name.clone();
     tokio::spawn(run_actor(
         endpoint.clone(),
         server_name,
         routes.clone(),
+        receive_buffers.clone(),
         events_tx,
         actor_tx.clone(),
         commands_rx,
@@ -312,6 +326,7 @@ pub(crate) fn start(
         handle: PeerQuicHandle {
             commands: commands_tx,
             routes,
+            receive_buffers,
             outbound_enabled: config.trust.is_some(),
         },
         events: events_rx,
@@ -349,6 +364,7 @@ async fn run_actor(
     endpoint: Endpoint,
     server_name: String,
     routes: Arc<Mutex<SharedRoutes>>,
+    receive_buffers: ReceiveBufferPool,
     events: mpsc::Sender<PeerQuicEvent>,
     actor_tx: mpsc::Sender<ActorEvent>,
     mut commands: mpsc::Receiver<Command>,
@@ -444,6 +460,7 @@ async fn run_actor(
                         match register_connection(
                             connection,
                             routes.clone(),
+                            receive_buffers.clone(),
                             events.clone(),
                             actor_tx.clone(),
                         ).await {
@@ -542,6 +559,7 @@ fn route_available(
 async fn register_connection(
     connection: Connection,
     routes: Arc<Mutex<SharedRoutes>>,
+    receive_buffers: ReceiveBufferPool,
     events: mpsc::Sender<PeerQuicEvent>,
     actor: mpsc::Sender<ActorEvent>,
 ) -> Result<ConnectionWriter, ()> {
@@ -569,6 +587,7 @@ async fn register_connection(
         stable_id,
         events,
         actor,
+        receive_buffers,
     ));
     Ok(ConnectionWriter {
         stable_id,
@@ -584,9 +603,16 @@ async fn write_loop(
     actor: mpsc::Sender<ActorEvent>,
 ) {
     while let Some(data) = frames.recv().await {
-        let frame = frame_payload(&data);
+        let length = (data.len() as u32).to_be_bytes();
+        let mut chunks = [
+            Bytes::copy_from_slice(&length),
+            Bytes::from(data),
+        ];
+        let write = async {
+            send.write_all_chunks(&mut chunks).await
+        };
         if !matches!(
-            tokio::time::timeout(IO_TIMEOUT, send.write_all(&frame)).await,
+            tokio::time::timeout(IO_TIMEOUT, write).await,
             Ok(Ok(()))
         ) {
             break;
@@ -602,14 +628,16 @@ async fn read_connection(
     stable_id: usize,
     events: mpsc::Sender<PeerQuicEvent>,
     actor: mpsc::Sender<ActorEvent>,
+    receive_buffers: ReceiveBufferPool,
 ) {
     loop {
         let Ok(recv) = connection.accept_uni().await else {
             break;
         };
         let events = events.clone();
+        let receive_buffers = receive_buffers.clone();
         tokio::spawn(async move {
-            read_stream(recv, remote, events).await;
+            read_stream(recv, remote, events, receive_buffers).await;
         });
     }
     let _ = actor
@@ -620,6 +648,7 @@ async fn read_stream(
     mut recv: RecvStream,
     remote: SocketAddr,
     events: mpsc::Sender<PeerQuicEvent>,
+    receive_buffers: ReceiveBufferPool,
 ) {
     loop {
         let mut header = [0u8; 4];
@@ -634,20 +663,56 @@ async fn read_stream(
         if !(12..=MAX_PEER_FRAME).contains(&len) {
             break;
         }
-        let mut data = vec![0u8; len];
+        let mut data = take_receive_buffer(&receive_buffers, len);
         if !matches!(
             tokio::time::timeout(IO_TIMEOUT, recv.read_exact(&mut data))
                 .await,
             Ok(Ok(_))
         ) {
+            return_receive_buffer(&receive_buffers, data);
             break;
         }
         if data.len() < 12 || data[..4] != DATA_MAGIC {
+            return_receive_buffer(&receive_buffers, data);
             continue;
         }
         if data_session_id(&data).is_none() {
+            return_receive_buffer(&receive_buffers, data);
             continue;
         }
-        let _ = events.try_send(PeerQuicEvent::Datagram { from: remote, data });
+        if let Err(error) =
+            events.try_send(PeerQuicEvent::Datagram { from: remote, data })
+        {
+            let data = match error {
+                mpsc::error::TrySendError::Full(
+                    PeerQuicEvent::Datagram { data, .. },
+                )
+                | mpsc::error::TrySendError::Closed(
+                    PeerQuicEvent::Datagram { data, .. },
+                ) => data,
+            };
+            return_receive_buffer(&receive_buffers, data);
+        }
+    }
+}
+
+fn take_receive_buffer(pool: &ReceiveBufferPool, len: usize) -> Vec<u8> {
+    let mut buffer = pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop()
+        .unwrap_or_default();
+    buffer.clear();
+    buffer.resize(len, 0);
+    buffer
+}
+
+fn return_receive_buffer(pool: &ReceiveBufferPool, mut buffer: Vec<u8>) {
+    buffer.clear();
+    let mut pool = pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pool.len() < RECEIVE_BUFFER_POOL {
+        pool.push(buffer);
     }
 }

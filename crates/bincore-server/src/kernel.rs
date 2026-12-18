@@ -10,6 +10,7 @@ use bincore_punch::{
 use bincore_proto::NodeId;
 use bincore_relay::{RelayWireMessage, TlsFrame};
 use bincore_signal::{RelayEnvelope, SignalMessage, RELAY_MAGIC, SIGNAL_MAGIC};
+use bytes::Bytes;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -20,7 +21,9 @@ use crate::cluster::{
     ClusterRuntimeStats,
 };
 use crate::poll::PollServerEndpoint;
-use crate::relay_policy::{RelayJob, RelaySubmit, RelayTraffic};
+use crate::relay_policy::{
+    RelayImmediateSubmit, RelayJob, RelaySubmit, RelayTraffic,
+};
 use crate::revocation::ServerRevocationStore;
 use crate::tls::{
     event_channel, PlainWebSocketEndpoint, TlsHub, TlsServerEndpoint,
@@ -385,21 +388,22 @@ impl ServerKernel {
             return self.handle_signal(socket, data, from, now_secs).await;
         }
         if data.starts_with(&RELAY_MAGIC) {
-            let envelope = match RelayEnvelope::decode(data) {
-                Ok(envelope) => envelope,
-                Err(error) => {
-                    let _ = self.admission.allow_udp(from.ip());
-                    return Err(error.into());
-                }
-            };
+            let (source, destination_id) =
+                match RelayEnvelope::decode_endpoints(data) {
+                    Ok(endpoints) => endpoints,
+                    Err(error) => {
+                        let _ = self.admission.allow_udp(from.ip());
+                        return Err(error.into());
+                    }
+                };
             let network_id =
-                self.registry.relay_network(from, envelope.src, now_secs);
+                self.registry.relay_network(from, source, now_secs);
             let destination = self
                 .registry
                 .resolve_relay_destination(
                     from,
-                    envelope.src,
-                    envelope.dst,
+                    source,
+                    destination_id,
                     now_secs,
                 );
             if let Some(destination) = destination
@@ -408,27 +412,27 @@ impl ServerKernel {
                 })
             {
                 if let Some(shared_socket) = shared_socket {
-                    submit_udp_relay(
+                    submit_udp_relay_borrowed(
                         &self.relay_traffic,
                         &self.revocations,
                         shared_socket,
-                        envelope.src,
-                        envelope.dst,
+                        source,
+                        destination_id,
                         network_id,
-                        data.to_vec(),
+                        data,
                         destination.source,
                     );
                 } else if network_id.is_some_and(|network_id| {
                     !self.revocations.is_revoked(
                         network_id,
-                        envelope.src,
+                        source,
                     ) && !self.revocations.is_revoked(
                         network_id,
-                        envelope.dst,
+                        destination_id,
                     )
                 }) && self.relay_traffic.allow_scoped_at(
                     Instant::now(),
-                    envelope.src,
+                    source,
                     network_id,
                     data.len(),
                 )
@@ -436,7 +440,7 @@ impl ServerKernel {
                     socket.send_to(data, destination.source).await?;
                     self.relay_traffic.record_forwarded_scoped(
                         Instant::now(),
-                        envelope.src,
+                        source,
                         network_id,
                         data.len(),
                     );
@@ -447,7 +451,7 @@ impl ServerKernel {
                     if let Some(cluster) = &self.cluster_relay {
                         let _ = cluster.forward(
                             network_id,
-                            data.to_vec(),
+                            Bytes::from(data.to_vec()),
                             target,
                         );
                     } else {
@@ -1016,7 +1020,7 @@ fn handle_tls_signal(
         return;
     };
     let _ = event.reply.try_send(RelayWireMessage::Frame(
-        TlsFrame::Signal(response.encode()),
+        TlsFrame::Signal(response.encode().into()),
     ));
 }
 
@@ -1063,7 +1067,7 @@ async fn handle_cluster_command(
                 hub,
                 socket,
                 network_id,
-                &envelope,
+                envelope,
                 now_secs,
             )
             .await;
@@ -1129,20 +1133,22 @@ async fn deliver_cluster_relay(
     hub: &TlsHub,
     socket: &UdpSockets,
     network_id: [u8; 16],
-    data: &[u8],
+    envelope: Bytes,
     now_secs: u64,
 ) -> bool {
-    let Ok(envelope) = RelayEnvelope::decode(data) else {
+    let Ok((source, destination_id)) =
+        RelayEnvelope::decode_endpoints(&envelope)
+    else {
         return true;
     };
-    if envelope.src == envelope.dst {
+    if source == destination_id {
         return true;
     }
     let local_server = kernel.local_server_id();
     let destination = kernel.registry.resolve_cluster_relay_destination(
         &network_id,
-        envelope.src,
-        envelope.dst,
+        source,
+        destination_id,
         now_secs,
     );
     if destination.is_some_and(|destination| {
@@ -1152,7 +1158,15 @@ async fn deliver_cluster_relay(
     }) {
         return false;
     }
-    match hub.forward(network_id, envelope.clone()).await {
+    match hub
+        .forward_shared(
+            network_id,
+            source,
+            destination_id,
+            envelope.clone(),
+        )
+        .await
+    {
         RelayForwardOutcome::Delivered
         | RelayForwardOutcome::Rejected => true,
         RelayForwardOutcome::NoDestination => {
@@ -1169,10 +1183,10 @@ async fn deliver_cluster_relay(
                 &kernel.relay_traffic,
                 &kernel.revocations,
                 socket,
-                envelope.src,
-                envelope.dst,
+                source,
+                destination_id,
                 Some(network_id),
-                data.to_vec(),
+                envelope,
                 destination.source,
             );
             true
@@ -1180,36 +1194,180 @@ async fn deliver_cluster_relay(
     }
 }
 
-fn submit_udp_relay(
+trait RelayBuffer: Send + 'static {
+    fn as_slice(&self) -> &[u8];
+}
+
+impl RelayBuffer for Vec<u8> {
+    fn as_slice(&self) -> &[u8] {
+        self
+    }
+}
+
+impl RelayBuffer for Bytes {
+    fn as_slice(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+fn submit_udp_relay<P>(
     traffic: &Arc<RelayTraffic>,
     revocations: &ServerRevocationStore,
     socket: &UdpSockets,
     source: NodeId,
     destination_id: NodeId,
     network: Option<[u8; 16]>,
-    data: Vec<u8>,
+    data: P,
+    destination: SocketAddr,
+) where
+    P: RelayBuffer,
+{
+    let bytes = data.as_slice().len();
+    match traffic.try_submit_immediate_at(
+        Instant::now(),
+        source,
+        network,
+        bytes,
+    ) {
+        RelayImmediateSubmit::Ready => {
+            if udp_relay_revoked(
+                revocations,
+                network,
+                source,
+                destination_id,
+            ) {
+                return;
+            }
+            match socket.try_send_to(data.as_slice(), destination) {
+                Ok(_) => record_udp_relay_forwarded(
+                    traffic, source, network, bytes,
+                ),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    spawn_blocked_udp_relay(
+                        Arc::clone(traffic),
+                        revocations.clone(),
+                        socket.clone(),
+                        source,
+                        destination_id,
+                        network,
+                        data,
+                        destination,
+                        bytes,
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        RelayImmediateSubmit::Queue => enqueue_udp_relay(
+            traffic,
+            revocations,
+            socket,
+            source,
+            destination_id,
+            network,
+            data,
+            destination,
+            bytes,
+        ),
+        RelayImmediateSubmit::Rejected => {}
+    }
+}
+
+fn submit_udp_relay_borrowed(
+    traffic: &Arc<RelayTraffic>,
+    revocations: &ServerRevocationStore,
+    socket: &UdpSockets,
+    source: NodeId,
+    destination_id: NodeId,
+    network: Option<[u8; 16]>,
+    data: &[u8],
     destination: SocketAddr,
 ) {
     let bytes = data.len();
-    let source_for_job = source;
+    match traffic.try_submit_immediate_at(
+        Instant::now(),
+        source,
+        network,
+        bytes,
+    ) {
+        RelayImmediateSubmit::Ready => {
+            if udp_relay_revoked(
+                revocations,
+                network,
+                source,
+                destination_id,
+            ) {
+                return;
+            }
+            match socket.try_send_to(data, destination) {
+                Ok(_) => record_udp_relay_forwarded(
+                    traffic, source, network, bytes,
+                ),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    spawn_blocked_udp_relay(
+                        Arc::clone(traffic),
+                        revocations.clone(),
+                        socket.clone(),
+                        source,
+                        destination_id,
+                        network,
+                        data.to_vec(),
+                        destination,
+                        bytes,
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        RelayImmediateSubmit::Queue => enqueue_udp_relay(
+            traffic,
+            revocations,
+            socket,
+            source,
+            destination_id,
+            network,
+            data.to_vec(),
+            destination,
+            bytes,
+        ),
+        RelayImmediateSubmit::Rejected => {}
+    }
+}
+
+fn enqueue_udp_relay<P>(
+    traffic: &Arc<RelayTraffic>,
+    revocations: &ServerRevocationStore,
+    socket: &UdpSockets,
+    source: NodeId,
+    destination_id: NodeId,
+    network: Option<[u8; 16]>,
+    data: P,
+    destination: SocketAddr,
+    bytes: usize,
+) where
+    P: RelayBuffer,
+{
     let traffic_for_job = Arc::clone(traffic);
     let socket_for_job = socket.clone();
     let revocations_for_job = revocations.clone();
     let job: RelayJob = Box::new(move || {
-        if network.is_some_and(|network| {
-            revocations_for_job.is_revoked(network, source)
-                || revocations_for_job.is_revoked(
-                    network,
-                    destination_id,
-                )
-        }) {
+        if udp_relay_revoked(
+            &revocations_for_job,
+            network,
+            source,
+            destination_id,
+        ) {
             return false;
         }
-        match socket_for_job.try_send_to(&data, destination) {
+        match socket_for_job.try_send_to(data.as_slice(), destination) {
             Ok(_) => {
-                traffic_for_job.record_forwarded_scoped(
-                    Instant::now(),
-                    source_for_job,
+                record_udp_relay_forwarded(
+                    &traffic_for_job,
+                    source,
                     network,
                     bytes,
                 );
@@ -1218,27 +1376,17 @@ fn submit_udp_relay(
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock =>
             {
-                tokio::spawn(async move {
-                    if network.is_some_and(|network| {
-                        revocations_for_job.is_revoked(network, source)
-                            || revocations_for_job
-                                .is_revoked(network, destination_id)
-                    }) {
-                        return;
-                    }
-                    if socket_for_job
-                        .send_to(&data, destination)
-                        .await
-                        .is_ok()
-                    {
-                        traffic_for_job.record_forwarded_scoped(
-                            Instant::now(),
-                            source_for_job,
-                            network,
-                            bytes,
-                        );
-                    }
-                });
+                spawn_blocked_udp_relay(
+                    traffic_for_job,
+                    revocations_for_job,
+                    socket_for_job,
+                    source,
+                    destination_id,
+                    network,
+                    data,
+                    destination,
+                    bytes,
+                );
                 true
             }
             Err(_) => false,
@@ -1256,6 +1404,66 @@ fn submit_udp_relay(
         }
         RelaySubmit::Queued | RelaySubmit::Rejected => {}
     }
+}
+
+fn spawn_blocked_udp_relay<P>(
+    traffic: Arc<RelayTraffic>,
+    revocations: ServerRevocationStore,
+    socket: UdpSockets,
+    source: NodeId,
+    destination_id: NodeId,
+    network: Option<[u8; 16]>,
+    data: P,
+    destination: SocketAddr,
+    bytes: usize,
+) where
+    P: RelayBuffer,
+{
+    tokio::spawn(async move {
+        if udp_relay_revoked(
+            &revocations,
+            network,
+            source,
+            destination_id,
+        ) {
+            return;
+        }
+        if socket
+            .send_to(data.as_slice(), destination)
+            .await
+            .is_ok()
+        {
+            record_udp_relay_forwarded(
+                &traffic, source, network, bytes,
+            );
+        }
+    });
+}
+
+fn udp_relay_revoked(
+    revocations: &ServerRevocationStore,
+    network: Option<[u8; 16]>,
+    source: NodeId,
+    destination: NodeId,
+) -> bool {
+    network.is_some_and(|network| {
+        revocations.is_revoked(network, source)
+            || revocations.is_revoked(network, destination)
+    })
+}
+
+fn record_udp_relay_forwarded(
+    traffic: &RelayTraffic,
+    source: NodeId,
+    network: Option<[u8; 16]>,
+    bytes: usize,
+) {
+    traffic.record_forwarded_scoped(
+        Instant::now(),
+        source,
+        network,
+        bytes,
+    );
 }
 
 #[cfg(test)]
