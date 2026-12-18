@@ -28,6 +28,7 @@
 - [30 秒认识 BinCore](#30-秒认识-bincore)
 - [架构一览](#架构一览)
 - [核心能力](#核心能力)
+- [最新更新](#最新更新)
 - [快速开始](#快速开始)
 - [组网完成后如何使用](#组网完成后如何使用)
 - [运行模式](#运行模式)
@@ -93,6 +94,17 @@ flowchart LR
 | 运维与发布 | Windows 服务与失败回滚升级、Linux systemd、命名管道 / Unix socket 控制面、部署预检、SHA-256 发布清单与验收脚本 |
 
 更完整的实现说明见[架构设计](docs/architecture.md)、[协议规范](docs/protocol.md)与[使用手册](docs/user-guide.md)。
+
+## 最新更新
+
+本轮更新聚焦数据面热路径与 Linux 可靠性，不改变配置格式和既有协议语义：
+
+- **减少每包复制与分配**：客户端 UDP 接收、Peer QUIC 帧收发，以及服务端中继与集群转发复用接收缓冲或共享只读帧缓冲；`bincore-proto` 新增帧/TLV 编码缓冲池，并为已知 TLV 预留容量。
+- **集群成员发现更稳**：Raft 成员目录增加周期性同步兜底，避免对端连接尚未建立时一次性目录广播丢失，导致已发现成员无法加入共识。
+- **测试可在 Linux 稳定回归**：`bincore-punch` TCP 打洞用例改为确定性的“重试直至对端监听 / 无对端超时”验证，并修复 Unix IPC 与 IPv4/IPv6 双栈用例在 Linux 上的运行环境依赖。
+- **当前验证结果**：Ubuntu 24.04（x86_64，Rust stable）全量测试 `cargo test --workspace --all-targets --no-fail-fast` 共 63 个测试套件，386 通过、0 失败、17 个 `ignored`、0 编译警告。
+
+部署与配置方式不变；更多测试说明见 [Wiki：测试与性能](https://github.com/houdun-binge/BinCore/wiki/测试与性能)。
 
 ## 快速开始
 
